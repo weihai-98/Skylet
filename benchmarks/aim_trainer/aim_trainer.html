@@ -1,0 +1,490 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Human Benchmark · Aim Trainer</title>
+  <style>
+    * {
+      box-sizing: border-box;
+      margin: 0;
+      padding: 0;
+      user-select: none;
+      -webkit-user-select: none;
+    }
+    html, body {
+      width: 100vw;
+      height: 100vh;
+      overflow: hidden;
+      background: #2b87d1;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", Arial, sans-serif;
+      color: #ffffff;
+      cursor: crosshair;
+    }
+    #stageCanvas {
+      display: block;
+      width: 100vw;
+      height: 100vh;
+    }
+    #download {
+      display: none;
+      position: fixed;
+      right: 18px;
+      bottom: 14px;
+      padding: 7px 14px;
+      font-size: 13px;
+      font-weight: 600;
+      color: rgba(255, 255, 255, 0.92);
+      background: rgba(15, 42, 74, 0.55);
+      border: 1px solid rgba(255, 255, 255, 0.35);
+      border-radius: 6px;
+      cursor: pointer;
+      z-index: 20;
+    }
+    #download:hover {
+      background: rgba(15, 42, 74, 0.8);
+    }
+  </style>
+</head>
+<body>
+  <canvas id="stageCanvas"></canvas>
+  <button id="download" type="button">Export JSON</button>
+
+  <script>
+    (() => {
+      const params = new URLSearchParams(window.location.search);
+      const TOTAL_TARGETS = Math.max(1, parseInt(params.get("targets") || "30", 10));
+      const SEED = parseInt(params.get("seed") || "20261228", 10) >>> 0;
+      const TARGET_RADIUS = Math.max(20, parseInt(params.get("radius") || "46", 10));
+
+      // Deterministic Mulberry32 PRNG so all evaluated CUA methods face identical target trajectories
+      function mulberry32(a) {
+        return function() {
+          let t = (a += 0x6D2B79F5);
+          t = Math.imul(t ^ (t >>> 15), t | 1);
+          t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+          return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+        };
+      }
+
+      const canvas = document.getElementById("stageCanvas");
+      const ctx = canvas.getContext("2d", { alpha: false });
+      const dlBtn = document.getElementById("download");
+
+      let W = window.innerWidth || 1280;
+      let H = window.innerHeight || 736;
+      canvas.width = W;
+      canvas.height = H;
+
+      const START_POS = { x: Math.round(W * 0.5), y: Math.round(H * 0.462) }; // (640, 340) on 1280x736
+
+      function generateTargets(count, seed, width, height) {
+        const rng = mulberry32(seed);
+        const minX = 150;
+        const maxX = width - 150;
+        const minY = 136;
+        const maxY = height - 116;
+        const minJump = 210;
+        const list = [];
+        let prev = { x: START_POS.x, y: START_POS.y };
+        for (let i = 0; i < count; i++) {
+          let cand = null;
+          for (let tries = 0; tries < 64; tries++) {
+            const x = Math.round(minX + rng() * (maxX - minX));
+            const y = Math.round(minY + rng() * (maxY - minY));
+            if (Math.hypot(x - prev.x, y - prev.y) >= minJump) {
+              cand = { x, y };
+              break;
+            }
+            cand = { x, y };
+          }
+          list.push(cand);
+          prev = cand;
+        }
+        return list;
+      }
+
+      const targets = generateTargets(TOTAL_TARGETS, SEED, W, H);
+
+      let phase = "ready"; // "ready" | "playing" | "finished"
+      let targetIdx = 0;   // 1..TOTAL_TARGETS during "playing"
+      let currentTarget = { x: START_POS.x, y: START_POS.y };
+      const pageReadyPerfMs = performance.now();
+      const pageReadyEpochMs = Date.now();
+      let playStartPerfMs = 0;
+      let playStartEpochMs = 0;
+      let finishPerfMs = 0;
+      let finishEpochMs = 0;
+      let shownPerfMs = pageReadyPerfMs;
+      let shownEpochMs = pageReadyEpochMs;
+      let curTargetMisses = 0;
+      let totalMisses = 0;
+      let preStartMisses = 0;
+      let startClickRecord = null;
+      const hits = [];
+      const allClicks = [];
+      let finalReport = null;
+
+      // Button bounds on results screen (only Try again if explicitly clicked when allowed)
+      const saveBtnRect = { x: Math.round(W * 0.5) - 138, y: 472, w: 128, h: 46 };
+      const retryBtnRect = { x: Math.round(W * 0.5) + 10, y: 472, w: 128, h: 46 };
+
+      function drawBullseye(cx, cy, r) {
+        ctx.save();
+        // Subtle drop shadow for depth
+        ctx.beginPath();
+        ctx.arc(cx, cy + 2, r + 1, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(12, 48, 84, 0.22)";
+        ctx.fill();
+
+        // Outer disc
+        ctx.beginPath();
+        ctx.arc(cx, cy, r, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(255, 255, 255, 0.24)";
+        ctx.fill();
+        ctx.lineWidth = 3.0;
+        ctx.strokeStyle = "#ffffff";
+        ctx.stroke();
+
+        // Crosshair lines (exact Human Benchmark Aim Trainer bullseye style)
+        ctx.beginPath();
+        ctx.moveTo(cx - r, cy);
+        ctx.lineTo(cx + r, cy);
+        ctx.moveTo(cx, cy - r);
+        ctx.lineTo(cx, cy + r);
+        ctx.lineWidth = 1.8;
+        ctx.strokeStyle = "rgba(255, 255, 255, 0.82)";
+        ctx.stroke();
+
+        // Middle ring
+        const rMid = Math.round(r * 0.66);
+        ctx.beginPath();
+        ctx.arc(cx, cy, rMid, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(255, 255, 255, 0.14)";
+        ctx.fill();
+        ctx.lineWidth = 2.6;
+        ctx.strokeStyle = "#ffffff";
+        ctx.stroke();
+
+        // Inner ring
+        const rIn = Math.round(r * 0.34);
+        ctx.beginPath();
+        ctx.arc(cx, cy, rIn, 0, Math.PI * 2);
+        ctx.fillStyle = "rgba(255, 255, 255, 0.26)";
+        ctx.fill();
+        ctx.lineWidth = 2.5;
+        ctx.strokeStyle = "#ffffff";
+        ctx.stroke();
+
+        // Center dot
+        ctx.beginPath();
+        ctx.arc(cx, cy, 4.5, 0, Math.PI * 2);
+        ctx.fillStyle = "#ffffff";
+        ctx.fill();
+        ctx.restore();
+      }
+
+      function drawRoundedRect(x, y, w, h, rad, fillStyle, strokeStyle) {
+        ctx.beginPath();
+        ctx.moveTo(x + rad, y);
+        ctx.lineTo(x + w - rad, y);
+        ctx.quadraticCurveTo(x + w, y, x + w, y + rad);
+        ctx.lineTo(x + w, y + h - rad);
+        ctx.quadraticCurveTo(x + w, y + h, x + w - rad, y + h);
+        ctx.lineTo(x + rad, y + h);
+        ctx.quadraticCurveTo(x, y + h, x, y + h - rad);
+        ctx.lineTo(x, y + rad);
+        ctx.quadraticCurveTo(x, y, x + rad, y);
+        ctx.closePath();
+        if (fillStyle) {
+          ctx.fillStyle = fillStyle;
+          ctx.fill();
+        }
+        if (strokeStyle) {
+          ctx.strokeStyle = strokeStyle;
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+      }
+
+      function render() {
+        // Classic Human Benchmark Aim Trainer blue stage
+        ctx.fillStyle = "#2b87d1";
+        ctx.fillRect(0, 0, W, H);
+
+        // Top bar
+        ctx.fillStyle = "rgba(18, 66, 112, 0.32)";
+        ctx.fillRect(0, 0, W, 40);
+        ctx.font = "600 14px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+        ctx.fillStyle = "rgba(255, 255, 255, 0.85)";
+        ctx.textAlign = "left";
+        ctx.textBaseline = "middle";
+        ctx.fillText("HUMAN BENCHMARK  ·  AIM TRAINER", 22, 20);
+        ctx.textAlign = "right";
+        ctx.fillStyle = "rgba(255, 255, 255, 0.72)";
+        ctx.fillText(`Goal: ${TOTAL_TARGETS} Targets  ·  Seed #${SEED}`, W - 22, 20);
+
+        if (phase === "ready") {
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillStyle = "#ffffff";
+          ctx.font = "700 54px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+          ctx.fillText("Aim Trainer", W * 0.5, 195);
+
+          drawBullseye(START_POS.x, START_POS.y, TARGET_RADIUS);
+
+          ctx.fillStyle = "#ffffff";
+          ctx.font = "500 25px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+          ctx.fillText(`Hit ${TOTAL_TARGETS} targets as quickly as you can`, W * 0.5, 448);
+
+          ctx.fillStyle = "rgba(255, 255, 255, 0.86)";
+          ctx.font = "400 19px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+          ctx.fillText("Click the target above to begin.", W * 0.5, 488);
+          return;
+        }
+
+        if (phase === "playing") {
+          const remaining = TOTAL_TARGETS - targetIdx + 1;
+          ctx.textBaseline = "middle";
+          const label = "Remaining ";
+          const numStr = String(remaining);
+          ctx.font = "600 25px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+          const lw = ctx.measureText(label).width;
+          ctx.font = "700 27px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+          const nw = ctx.measureText(numStr).width;
+          const startX = (W - (lw + nw)) * 0.5;
+
+          ctx.textAlign = "left";
+          ctx.font = "600 25px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+          ctx.fillStyle = "rgba(255, 255, 255, 0.76)";
+          ctx.fillText(label, startX, 74);
+
+          ctx.font = "700 27px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+          ctx.fillStyle = "#ffffff";
+          ctx.fillText(numStr, startX + lw, 74);
+
+          drawBullseye(currentTarget.x, currentTarget.y, TARGET_RADIUS);
+          return;
+        }
+
+        if (phase === "finished" && finalReport) {
+          // Results emblem (concentric bullseye icon matching Human Benchmark results screen)
+          const icx = W * 0.5;
+          const icy = 188;
+          for (const [rr, lw] of [[38, 5.5], [24, 5.0], [11, 4.5]]) {
+            ctx.beginPath();
+            ctx.arc(icx, icy, rr, 0, Math.PI * 2);
+            ctx.lineWidth = lw;
+            ctx.strokeStyle = "#ffffff";
+            ctx.stroke();
+          }
+          ctx.beginPath();
+          ctx.arc(icx, icy, 3.5, 0, Math.PI * 2);
+          ctx.fillStyle = "#ffffff";
+          ctx.fill();
+
+          ctx.textAlign = "center";
+          ctx.textBaseline = "middle";
+          ctx.fillStyle = "rgba(255, 255, 255, 0.94)";
+          ctx.font = "500 24px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+          ctx.fillText("Average time per target", W * 0.5, 268);
+
+          ctx.fillStyle = "#ffffff";
+          ctx.font = "700 82px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+          ctx.fillText(`${finalReport.average_ms_rounded}ms`, W * 0.5, 346);
+
+          ctx.fillStyle = "rgba(255, 255, 255, 0.88)";
+          ctx.font = "500 18px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+          ctx.fillText(
+            `${finalReport.targets_hit}/${finalReport.targets_total} targets hit  ·  Median ${Math.round(finalReport.median_ms)}ms  ·  Accuracy ${finalReport.hit_accuracy_pct.toFixed(1)}%  ·  Active ${(finalReport.active_play_ms / 1000).toFixed(2)}s`,
+            W * 0.5,
+            416
+          );
+
+          ctx.fillStyle = "rgba(255, 255, 255, 0.78)";
+          ctx.font = "400 16px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+          ctx.fillText("Save your score to see how you compare.", W * 0.5, 446);
+
+          // Buttons matching Human Benchmark results UI
+          drawRoundedRect(saveBtnRect.x, saveBtnRect.y, saveBtnRect.w, saveBtnRect.h, 5, "#ffd154", null);
+          ctx.fillStyle = "#222222";
+          ctx.font = "700 16px -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif";
+          ctx.fillText("Save score", saveBtnRect.x + saveBtnRect.w * 0.5, saveBtnRect.y + saveBtnRect.h * 0.5);
+
+          drawRoundedRect(retryBtnRect.x, retryBtnRect.y, retryBtnRect.w, retryBtnRect.h, 5, "rgba(255, 255, 255, 0.85)", null);
+          ctx.fillStyle = "#222222";
+          ctx.fillText("Try again", retryBtnRect.x + retryBtnRect.w * 0.5, retryBtnRect.y + retryBtnRect.h * 0.5);
+        }
+      }
+
+      function computePercentile(sortedArr, q) {
+        if (!sortedArr.length) return 0;
+        const pos = Math.min(sortedArr.length - 1, Math.max(0, Math.round(q * (sortedArr.length - 1))));
+        return sortedArr[pos];
+      }
+
+      function buildFinalReport() {
+        const rList = hits.map((h) => h.reaction_ms);
+        const sortedR = [...rList].sort((a, b) => a - b);
+        const errList = hits.map((h) => h.error_px);
+        const sumR = rList.reduce((acc, v) => acc + v, 0);
+        const meanR = rList.length ? sumR / rList.length : 0;
+        const meanErr = errList.length ? errList.reduce((a, b) => a + b, 0) / errList.length : 0;
+        const totalAttempts = hits.length + totalMisses;
+        const accPct = totalAttempts > 0 ? (100.0 * hits.length) / totalAttempts : 0.0;
+        // Standard 0-1000 score mapping (<=200ms -> 1000, linear/hyperbolic reference + accuracy)
+        const normScore = Math.max(0, Math.min(1000, Math.round(1000 * (220 / Math.max(220, meanR)) * (accPct / 100.0))));
+
+        return {
+          benchmark: "HumanBenchmark-AimTrainer",
+          task_id: "aim_trainer_30",
+          seed: SEED,
+          viewport: [W, H],
+          target_radius_px: TARGET_RADIUS,
+          targets_total: TOTAL_TARGETS,
+          targets_hit: hits.length,
+          total_misses: totalMisses,
+          pre_start_misses: preStartMisses,
+          hit_accuracy_pct: Number(accPct.toFixed(2)),
+          average_ms: Number(meanR.toFixed(2)),
+          average_ms_rounded: Math.round(meanR),
+          median_ms: Number(computePercentile(sortedR, 0.5).toFixed(2)),
+          p90_ms: Number(computePercentile(sortedR, 0.9).toFixed(2)),
+          min_ms: Number((sortedR[0] || 0).toFixed(2)),
+          max_ms: Number((sortedR[sortedR.length - 1] || 0).toFixed(2)),
+          mean_error_px: Number(meanErr.toFixed(2)),
+          active_play_ms: Number((finishPerfMs - playStartPerfMs).toFixed(2)),
+          total_from_page_load_ms: Number((finishPerfMs - pageReadyPerfMs).toFixed(2)),
+          play_start_epoch_ms: playStartEpochMs,
+          finish_epoch_ms: finishEpochMs,
+          score: normScore,
+          pass: hits.length === TOTAL_TARGETS,
+          start_click: startClickRecord,
+          hits: hits,
+          all_clicks: allClicks,
+        };
+      }
+
+      canvas.addEventListener("mousedown", (e) => {
+        if (e.button !== 0) return;
+        const rect = canvas.getBoundingClientRect();
+        const x = e.clientX - rect.left;
+        const y = e.clientY - rect.top;
+        const nowPerf = performance.now();
+        const nowEpoch = Date.now();
+
+        if (phase === "ready") {
+          const dist = Math.hypot(x - START_POS.x, y - START_POS.y);
+          if (dist <= TARGET_RADIUS + 4) {
+            playStartPerfMs = nowPerf;
+            playStartEpochMs = nowEpoch;
+            startClickRecord = {
+              target_x: START_POS.x,
+              target_y: START_POS.y,
+              click_x: Math.round(x),
+              click_y: Math.round(y),
+              error_px: Number(dist.toFixed(2)),
+              since_page_ready_ms: Number((nowPerf - pageReadyPerfMs).toFixed(2)),
+              at_epoch_ms: nowEpoch,
+            };
+            allClicks.push({ kind: "start_hit", ...startClickRecord });
+            phase = "playing";
+            targetIdx = 1;
+            curTargetMisses = 0;
+            currentTarget = targets[0];
+            shownPerfMs = performance.now();
+            shownEpochMs = Date.now();
+            render();
+          } else {
+            preStartMisses += 1;
+            allClicks.push({
+              kind: "pre_start_miss",
+              target_x: START_POS.x,
+              target_y: START_POS.y,
+              click_x: Math.round(x),
+              click_y: Math.round(y),
+              error_px: Number(dist.toFixed(2)),
+              at_epoch_ms: nowEpoch,
+            });
+          }
+          return;
+        }
+
+        if (phase === "playing") {
+          const dist = Math.hypot(x - currentTarget.x, y - currentTarget.y);
+          const sinceShown = nowPerf - shownPerfMs;
+          if (dist <= TARGET_RADIUS) {
+            const rec = {
+              target_index: targetIdx,
+              remaining_before: TOTAL_TARGETS - targetIdx + 1,
+              target_x: currentTarget.x,
+              target_y: currentTarget.y,
+              click_x: Math.round(x),
+              click_y: Math.round(y),
+              error_px: Number(dist.toFixed(2)),
+              reaction_ms: Number(sinceShown.toFixed(2)),
+              shown_epoch_ms: shownEpochMs,
+              hit_epoch_ms: nowEpoch,
+              rel_play_ms: Number((nowPerf - playStartPerfMs).toFixed(2)),
+              misses_before_hit: curTargetMisses,
+            };
+            hits.push(rec);
+            allClicks.push({ kind: "hit", ...rec });
+            curTargetMisses = 0;
+
+            if (targetIdx < TOTAL_TARGETS) {
+              targetIdx += 1;
+              currentTarget = targets[targetIdx - 1];
+              shownPerfMs = performance.now();
+              shownEpochMs = Date.now();
+              render();
+            } else {
+              finishPerfMs = nowPerf;
+              finishEpochMs = nowEpoch;
+              phase = "finished";
+              finalReport = buildFinalReport();
+              window.__aimTrainerReport = finalReport;
+              render();
+              dlBtn.style.display = "block";
+            }
+          } else {
+            curTargetMisses += 1;
+            totalMisses += 1;
+            allClicks.push({
+              kind: "miss",
+              target_index: targetIdx,
+              remaining_before: TOTAL_TARGETS - targetIdx + 1,
+              target_x: currentTarget.x,
+              target_y: currentTarget.y,
+              click_x: Math.round(x),
+              click_y: Math.round(y),
+              error_px: Number(dist.toFixed(2)),
+              since_shown_ms: Number(sinceShown.toFixed(2)),
+              at_epoch_ms: nowEpoch,
+              rel_play_ms: Number((nowPerf - playStartPerfMs).toFixed(2)),
+            });
+          }
+          return;
+        }
+        // In "finished" phase, ignore stage clicks so final metrics remain immutable for export.
+      });
+
+      dlBtn.addEventListener("click", (e) => {
+        e.stopPropagation();
+        const payload = finalReport || buildFinalReport();
+        const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement("a");
+        a.href = url;
+        a.download = `AimTrainer-seed${SEED}-t${TOTAL_TARGETS}.json`;
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        setTimeout(() => URL.revokeObjectURL(url), 1500);
+      });
+
+      render();
+    })();
+  </script>
+</body>
+</html>

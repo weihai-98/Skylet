@@ -1,0 +1,23 @@
+Skylet: Your First Efficient On-Device Personal Computer-Use Agents
+Copyright 2026 Skylet Contributors
+Licensed under the Apache License, Version 2.0.
+
+This product includes and adapts open-source software components from:
+
+1. FlashCUA (https://github.com/Pranjal2041/FlashCUA)
+   Copyright 2026 FlashCUA contributors (Pranjal Aggarwal, Sean Welleck)
+   Licensed under the Apache License, Version 2.0.
+   Used in `skylet/protocol/` (real-time interaction language parser, X11 desktop
+   capture/execution primitives, QUIC wire transport `net/`, and low-latency vLLM
+   runtime patch `vllm.patch`).
+
+2. vLLM (https://github.com/vllm-project/vllm)
+   Copyright contributors to the vLLM project
+   Licensed under the Apache License, Version 2.0.
+   Skylet applies runtime overlays onto vLLM under Apache License, Version 2.0.
+
+3. MiniSkydive (https://github.com/MiG-NJU/MiniSkydive)
+   Copyright 2026 MiniSkydive contributors
+   Licensed under the Apache License, Version 2.0.
+   Used in `skylet/audio/` (local CPU streaming Silero-VAD and SenseVoice-Small
+   INT8 ONNX speech recognition frontend).

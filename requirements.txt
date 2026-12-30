@@ -1,0 +1,50 @@
+# ==============================================================================
+# Skylet — Python 3.12 Runtime Requirements (Linux x86_64)
+#
+# Install with uv (recommended — handled automatically by scripts/install.sh):
+#   uv pip install --index-strategy unsafe-best-match -r requirements.txt
+# ==============================================================================
+--extra-index-url https://download.pytorch.org/whl/cu130
+
+# 1. Core Pinned vLLM + PyTorch CU130 Runtime (FlashCUA / Skylet Base)
+#    NOTE: After installing vllm, scripts/install.sh applies skylet/protocol/vllm.patch
+#    and compiles csrc/setup_moe.py (5-ISA C++20 CPU MoE extension).
+vllm @ https://wheels.vllm.ai/ba1a4f28d5e46f10b253fa0ab5e3c7db346d90e5/vllm-0.36.0rc1.dev40%2Bgba1a4f28d-cp311-abi3-manylinux_2_28_x86_64.whl
+nvidia-cuda-nvcc>=13.0,<13.1
+nvidia-cuda-crt>=13.0,<13.1
+nvidia-nvvm>=13.0,<13.1
+
+# 2. C++ Extension Build Tooling
+setuptools>=75.0
+wheel>=0.44.0
+ninja>=1.11.1
+
+# 3. Real-Time GUI / X11 / Video / QUIC Transport Runtime
+numpy==2.3.5
+pillow==13.0.0
+msgspec==0.23.0
+python-xlib==0.33
+mss==10.2.0
+av==19.1.0
+playwright==1.66.1
+websockets>=13.0
+orjson>=3.10.0
+tiktoken>=0.8.0
+
+# 4. Streaming Audio Loopback (Local CPU Silero-VAD + SenseVoice-Small INT8 ASR)
+sherpa-onnx==2.0.4
+onnxruntime>=1.20.0
+silero-vad==6.3
+soundfile>=0.12.1
+
+# 5. Hardware Telemetry, Profiling, Plotting & Video Rendering
+nvidia-ml-py>=12.560.0
+psutil>=6.0.0
+py-cpuinfo==9.0.0
+matplotlib>=3.9.0
+pandas>=2.2.0
+opencv-python-headless>=4.10.0
+huggingface-hub>=0.26.0
+hf-transfer>=0.1.8
+requests>=2.32.0
+filelock>=3.16.0

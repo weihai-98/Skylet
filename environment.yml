@@ -1,0 +1,14 @@
+# Skylet — Conda / Mamba Python 3.12 Environment Definition
+# Usage (recommended one-click installer):
+#   bash scripts/install.sh
+name: skylet
+channels:
+  - conda-forge
+dependencies:
+  - python=3.12
+  - pip>=24.2
+  - cmake>=3.26
+  - ninja>=1.11
+  - pkg-config
+  - git
+  - ffmpeg

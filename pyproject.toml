@@ -1,0 +1,22 @@
+[build-system]
+requires = ["setuptools>=75.0", "wheel>=0.44.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "skylet"
+version = "0.1.0"
+description = "Skylet: Your First Efficient On-Device Personal Computer-Use Agents"
+readme = "README.md"
+license = { file = "LICENSE" }
+requires-python = ">=3.12"
+authors = [{ name = "Skylet Team" }]
+keywords = ["computer-use-agent", "on-device-ai", "moe-offloading", "multimodal", "full-duplex", "vllm"]
+
+[project.scripts]
+skylet = "skylet.cli:main"
+
+[tool.setuptools]
+packages = ["skylet", "skylet.audio", "skylet.protocol", "skylet.vllm_plugin", "skylet.runtime"]
+
+[tool.setuptools.package-data]
+"skylet.protocol" = ["VLLM_BASE", "vllm.patch", "overlays.json", "prompt.txt", "passthrough.jinja"]

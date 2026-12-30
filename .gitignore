@@ -1,0 +1,45 @@
+# Bytecode & Python packaging
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.eggs/
+.venv/
+venv/
+activate_skylet.sh
+
+# Compiled C++ / CUDA / Rust artifacts
+*.so
+*.o
+*.a
+*.d
+*.dylib
+*.dll
+.target/
+.build/
+target/
+
+# Model weights, packed MoE shards, VM images & datasets (NEVER commit!)
+*.safetensors
+*.bin
+*.pt
+*.pth
+*.onnx
+*.gguf
+*.amx4
+*.fp8e
+*.qcow2
+*.qcow2.zip
+*.tar.gz
+models/
+model/
+
+# Evaluation logs, runtime traces & temporary files
+results/
+runs/
+logs/
+tmp/
+slurm-*.out
+.DS_Store
