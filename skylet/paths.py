@@ -36,6 +36,19 @@ def default_model_dir() -> Path:
     return default_model_root() / "Qwen4-35B-A3B-FP8"
 
 
+def default_dense_model_dir() -> Path:
+    for key in ("SKYLET_DENSE_MODEL_DIR", "SKYLET_MODEL_DIR", "MODEL_DIR"):
+        val = os.environ.get(key, "").strip()
+        if val:
+            return Path(val).expanduser().resolve()
+    root = default_model_root()
+    for name in ("GUI-Owl-1.5-8B-Instruct", "GUI-Owl-1.5-8B-Think"):
+        cand = root / name
+        if cand.is_dir():
+            return cand.resolve()
+    return root / "GUI-Owl-1.5-8B-Instruct"
+
+
 def default_moe_dir(dtype: str = "int4") -> Path:
     val = os.environ.get("SKYLET_MOE_DIR", "").strip()
     if val:

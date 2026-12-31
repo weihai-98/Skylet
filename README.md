@@ -126,6 +126,10 @@ python scripts/prepare_models.py --moe-dtype int4
 # 3. Start Skylet server (<= 8 GB VRAM) & launch built-in Aim Trainer demo
 skylet serve --vram-limit-gb 8 --max-cores 12 --host-mem-limit-gb 64 --moe-dtype int4
 skylet demo aim-trainer --relay 127.0.0.1:9000
+
+# Optional: Dense VLM mode (<= 4 GB VRAM) for GUI-Owl-1.5-8B-Instruct / GUI-Owl-1.5-8B-Think
+python scripts/prepare_models.py --model-family gui-owl-8b-instruct
+skylet serve-openai --vram-limit-gb 4 --max-cores 12 --host-mem-limit-gb 64
 ```
 
 | Benchmark | Setup |

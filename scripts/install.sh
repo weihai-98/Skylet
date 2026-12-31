@@ -205,8 +205,8 @@ if ! command -v cargo >/dev/null 2>&1; then
 fi
 CARGO_TARGET_DIR="${CARGO_TARGET_DIR}" bash "${SKYLET_ROOT}/skylet/protocol/net/build.sh"
 
-# 6. Compile C++20 Single-Binary 5-ISA CPU MoE Extension (`skylet_moe_ext`)
-echo ">>> [6/7] Compiling C++20 5-ISA CPU MoE extension (AVX2 / AVX-VNNI / AVX-512 / AMX) ..."
+# 6. Compile C++20 Single-Binary 5-ISA CPU Extensions (`skylet_moe_ext` & `skylet_dense_ext`)
+echo ">>> [6/7] Compiling C++20 5-ISA CPU MoE & Dense extensions (AVX2 / AVX-VNNI / AVX-512 VNNI / AVX-512 BF16 / AMX) ..."
 export CUDA_HOME="${SITE_PKG}/nvidia/cu13"
 WSL_LIB_PREFIX=""
 if [ -d "/usr/lib/wsl/lib" ]; then WSL_LIB_PREFIX="/usr/lib/wsl/lib:"; fi
@@ -214,10 +214,15 @@ export LD_LIBRARY_PATH="${WSL_LIB_PREFIX}${ENV_DIR}/lib:${CUDA_HOME}/lib:${LD_LI
 
 (
   cd "${SKYLET_ROOT}/csrc"
-  rm -rf build skylet_moe_ext*.so
+  rm -rf build skylet_moe_ext*.so skylet_dense_ext*.so
   MAX_JOBS=6 "${SKYLET_PY}" -B setup_moe.py build_ext --inplace
   cp -f skylet_moe_ext*.so "${SKYLET_ROOT}/skylet/"
   rm -rf build skylet_moe_ext*.so
+  if [ -f setup_dense.py ]; then
+    MAX_JOBS=6 "${SKYLET_PY}" -B setup_dense.py build_ext --inplace
+    cp -f skylet_dense_ext*.so "${SKYLET_ROOT}/skylet/"
+    rm -rf build skylet_dense_ext*.so
+  fi
 )
 
 "${UV_BIN}" pip install --python "${SKYLET_PY}" --no-build-isolation --no-deps -e "${SKYLET_ROOT}"

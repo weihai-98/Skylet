@@ -53,6 +53,12 @@ def download_omni_interact(bench_root: Path) -> None:
     from huggingface_hub import hf_hub_download
 
     omni_dir = bench_root / "OmniInteract"
+    if not (omni_dir / "eval" / "evaluation" / "run_batch_unified_eval.py").is_file():
+        if not omni_dir.exists():
+            subprocess.run(
+                ["git", "clone", "--depth", "1", "https://github.com/Lucky-Lance/OmniInteract.git", str(omni_dir)],
+                check=True,
+            )
     omni_dir.mkdir(parents=True, exist_ok=True)
     if (omni_dir / "data" / "1q1a").is_dir():
         print(f"[OmniInteract] Already extracted at {omni_dir / 'data'}")

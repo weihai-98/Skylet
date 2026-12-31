@@ -100,10 +100,39 @@ class AdaptiveExecutionPlan:
 
 
 @dataclass(frozen=True)
+class DenseExecutionPlan:
+    """Multi-hardware adaptive execution plan for Dense VLMs (e.g. `GUI-Owl-1.5-8B-Instruct` / `Qwen3-VL-8B`)
+    scaling across any user-specified `(CPU cores, Host DRAM capacity, GPU VRAM budget)`."""
+
+    quant_mode: str                        # "fp8" (SM89+ FP8 TC or SM80/86 W8A16-FP8 BF16 TC) | "int4" | "bf16"
+    gpu_linear_kernel: str                 # "fp8_cutlass_tc" | "ampere_w8a16_bf16_tc" | "w4a16_marlin" | "bf16_cublas"
+    exec_mode: str                         # "role_swap_coop" | "gpu_stream" | "full_gpu_resident" | "naive_4gb"
+    vit_dtype_mode: str                    # "bf16" (lossless default) | "fp8"
+    kv_cache_dtype: str                    # "fp8" (SM89+) | "nvfp4" (SM100+) | "bfloat16" (SM80/86 Ampere)
+    kv_cache_memory_bytes: int
+    recommended_max_model_len: int
+    recommended_max_num_batched_tokens: int
+    recommended_encoder_cache_size: int
+    recommended_spec_method: str           # "suffix" | "ngram" | "none"
+    recommended_spec_tokens: int
+    coop_split_ratio: float                # CPU compute fraction during cooperative Decode
+    est_resident_attn_layers: int          # out of 36
+    est_resident_mlp_layers: int           # out of 36
+    host_dram_tier: str                    # "low_dram" (<=22 GiB) | "medium_dram" (<=44 GiB) | "high_dram" (>44 GiB)
+    embed_offload_mode: str                # "gpu_resident" | "pinned_uva_cpu_gather" | "pageable_cpu_gather"
+    deepstack_offload_mode: str            # "pinned_host_stream" | "gpu_resident"
+    vit_feature_cache_entries: int
+    host_encoder_cache_entries: int
+    preseed_suffix_corpus: bool
+    compact_mlp_ring: bool
+
+
+@dataclass(frozen=True)
 class HardwareProfile:
     cpu: CPUProfile
     gpu: GPUProfile
     plan: AdaptiveExecutionPlan
+    dense_plan: DenseExecutionPlan
     simulation_notes: list[str]
 
     def to_dict(self) -> dict[str, Any]:
@@ -389,19 +418,25 @@ def detect_gpu_profile(device_index: int = 0) -> GPUProfile:
         eff_tier = detected_tier
 
     # Configurable GPU VRAM budget:
-    # - SKYLET_HARD_VRAM_MIB=<float> or "auto" (uses physical GPU total VRAM)
-    # - SKYLET_VRAM_LIMIT_GB=<float> (convenience GB knob, e.g. 8, 12, 16, 24)
+    # - SKYLET_HARD_VRAM_MIB=<float> or "auto" (uses full physical GPU total VRAM)
+    # - SKYLET_VRAM_LIMIT_GB=<float> or "auto" (convenience GB knob, e.g. 4, 6, 8, 12, 16, 24, auto)
+    # When unset or "auto", defaults to `phys_vram_mib` (no hardcoded artificial ceiling!).
+    from skylet.vram_guard import is_auto_limit_token
+
     vram_gb_env = os.environ.get("SKYLET_VRAM_LIMIT_GB", "").strip()
     vram_mib_env = os.environ.get("SKYLET_HARD_VRAM_MIB", "").strip()
-    if vram_gb_env and vram_gb_env.lower() != "auto":
-        cfg_vram_mib = min(phys_vram_mib, float(vram_gb_env) * 1024.0)
-    elif vram_mib_env:
-        if vram_mib_env.lower() == "auto":
+    if vram_mib_env:
+        if is_auto_limit_token(vram_mib_env):
             cfg_vram_mib = phys_vram_mib
         else:
             cfg_vram_mib = min(phys_vram_mib, float(vram_mib_env))
+    elif vram_gb_env:
+        if is_auto_limit_token(vram_gb_env):
+            cfg_vram_mib = phys_vram_mib
+        else:
+            cfg_vram_mib = min(phys_vram_mib, float(vram_gb_env) * 1024.0)
     else:
-        cfg_vram_mib = min(phys_vram_mib, 8192.0)
+        cfg_vram_mib = phys_vram_mib
 
     supports_fp8 = (sm_arch >= 89) and (eff_tier != "ampere_w4a16")
     supports_nvfp4 = (sm_arch >= 100) and (eff_tier == "blackwell_fp8")
@@ -424,8 +459,9 @@ def detect_gpu_profile(device_index: int = 0) -> GPUProfile:
     )
 
 
-def build_hardware_profile(device_index: int = 0) -> HardwareProfile:
+def discover_cpu_profile() -> CPUProfile:
     from skylet.numa_guard import get_physical_core_map
+    from skylet.vram_guard import is_auto_limit_token
 
     vendor, brand, flags = _read_cpuinfo()
     det_isa = detect_best_cpu_isa(flags)
@@ -433,23 +469,28 @@ def build_hardware_profile(device_index: int = 0) -> HardwareProfile:
 
     phys_map = get_physical_core_map()
     total_phys_cores = max(1, len(phys_map))
-    allowed = os.sched_getaffinity(0)
+    allowed = set(os.sched_getaffinity(0))
+    pinned_all_env = os.environ.get("SKYLET_PINNED_ALL_CORES", "").strip()
+    if pinned_all_env:
+        from skylet.numa_guard import _parse_cpu_list
+
+        allowed.update(_parse_cpu_list(pinned_all_env))
     cpu_to_phys = {lc: pk for pk, lcs in phys_map.items() for lc in lcs}
     allowed_phys_cores = max(1, len({cpu_to_phys.get(c, (-1, c)) for c in allowed}))
 
     raw_max_c = os.environ.get("SKYLET_MAX_CORES", "").strip().lower()
-    if not raw_max_c or raw_max_c == "auto":
+    if is_auto_limit_token(raw_max_c) or raw_max_c == "all":
         cfg_max_cores = allowed_phys_cores
     else:
-        cfg_max_cores = max(2, min(allowed_phys_cores, int(raw_max_c)))
+        cfg_max_cores = max(2, min(allowed_phys_cores, int(float(raw_max_c))))
 
     l2_kib, l3_mib, numa_nodes, l3_domains, has_pe, topo_kind = _detect_cache_and_topology()
     host_ram_gib = _detect_host_ram_gib()
     raw_host_lim = os.environ.get("SKYLET_HOST_MEM_LIMIT_GB", "").strip().lower()
-    if not raw_host_lim or raw_host_lim == "auto":
+    if is_auto_limit_token(raw_host_lim) or raw_host_lim == "all":
         cfg_host_lim_gib = host_ram_gib
     else:
-        cfg_host_lim_gib = float(raw_host_lim)
+        cfg_host_lim_gib = max(8.0, float(raw_host_lim))
 
     meas_bw = measure_host_mem_bandwidth_gbs()
     raw_sim_bw = os.environ.get("SKYLET_SIM_DDR_BW_GBS", "").strip()
@@ -463,11 +504,14 @@ def build_hardware_profile(device_index: int = 0) -> HardwareProfile:
     else:
         bw_tier = "multi_ch_server"
 
-    raw_moe_t = os.environ.get("SKYLET_MOE_THREADS", os.environ.get("SKYLET_AMX_THREADS", "")).strip()
-    exp_moe_t = int(raw_moe_t) if (raw_moe_t and raw_moe_t.isdigit()) else None
+    raw_moe_t = os.environ.get(
+        "SKYLET_COMPUTE_THREADS",
+        os.environ.get("SKYLET_MOE_THREADS", os.environ.get("SKYLET_AMX_THREADS", "")),
+    ).strip()
+    exp_moe_t = int(raw_moe_t) if (raw_moe_t and raw_moe_t.isdigit() and int(raw_moe_t) > 0) else None
     moe_threads, rt_threads = compute_optimal_thread_split(cfg_max_cores, eff_bw, exp_moe_t)
 
-    cpu_prof = CPUProfile(
+    return CPUProfile(
         vendor=vendor,
         brand=brand,
         detected_isa=det_isa,
@@ -496,6 +540,211 @@ def build_hardware_profile(device_index: int = 0) -> HardwareProfile:
         simulated_ddr_bw_gbs=sim_bw,
         mem_bw_tier=bw_tier,
     )
+
+
+def compute_adaptive_coop_split_ratio(cpu_prof: CPUProfile, gpu_prof: GPUProfile) -> float:
+    """Compute hardware-balanced CPU/GPU cooperative MLP split ratio for Dense FP8 Decode."""
+    raw = os.environ.get("SKYLET_COOP_SPLIT_RATIO", "").strip().lower()
+    if raw and raw != "auto":
+        return max(0.125, min(0.875, float(raw)))
+
+    isa_factor = {
+        "amx": 1.00,
+        "avx512_bf16": 0.82,
+        "avx512_vnni": 0.68,
+        "avx_vnni": 0.58,
+        "avx2": 0.52,
+    }.get(cpu_prof.effective_isa, 0.52)
+
+    # Effective CPU DDR read bandwidth scaled by thread count & ISA unpack efficiency
+    thread_scale = min(1.0, max(0.25, cpu_prof.moe_threads / 8.0))
+    eff_cpu_gbs = cpu_prof.effective_mem_bw_gbs * isa_factor * (0.55 + 0.45 * thread_scale)
+
+    # Effective GPU PCIe H2D streaming bandwidth (Gen3 x16 ~12 GB/s, Gen4 x16 ~24 GB/s, Gen5 x16 ~50 GB/s)
+    p_gen = gpu_prof.pcie_gen or (5 if gpu_prof.sm_arch >= 90 else 4)
+    p_wid = gpu_prof.pcie_width or 16
+    base_pcie_gbs = {1: 3.2, 2: 6.4, 3: 12.5, 4: 24.5, 5: 49.0, 6: 96.0}.get(p_gen, 24.5) * (p_wid / 16.0)
+    if not gpu_prof.supports_native_fp8:
+        # Ampere W8A16-FP8 adds minimal on-GPU BF16 tile unpack (~8%)
+        base_pcie_gbs *= 0.92
+
+    raw_ratio = eff_cpu_gbs / max(10.0, eff_cpu_gbs + base_pcie_gbs)
+    # Snap to clean multiple of 1/32 (384 intermediate channels for I=12288, divisible by 128!)
+    snapped = round(raw_ratio * 32.0) / 32.0
+    # Proven empirical anchor on 9-core AMX + H20 Gen5 is 15/32 = 0.46875
+    if cpu_prof.effective_isa == "amx" and cpu_prof.moe_threads >= 8 and p_gen >= 5:
+        snapped = 0.46875
+    return float(max(0.1875, min(0.6875, snapped)))
+
+
+def build_dense_execution_plan(cpu_prof: CPUProfile, gpu_prof: GPUProfile, num_layers: int = 36) -> DenseExecutionPlan:
+    """Build hardware- and quota-adaptive execution plan for Dense VLMs (`Qwen3-VL-8B` / `GUI-Owl-1.5-8B`)."""
+    vram_mib = gpu_prof.configured_vram_limit_mib
+    dram_gib = cpu_prof.configured_host_mem_limit_gib
+
+    raw_q = os.environ.get("SKYLET_DENSE_QUANT", "auto").strip().lower()
+    if raw_q in ("", "auto", "w8a16"):
+        quant_mode = "fp8"
+    elif raw_q in ("fp8", "int4", "bf16"):
+        quant_mode = raw_q
+    else:
+        quant_mode = "fp8"
+
+    if quant_mode == "int4":
+        gpu_lin_kernel = "w4a16_marlin"
+        attn_layer_mib, mlp_layer_mib = 40.0, 74.25
+    elif quant_mode == "bf16":
+        gpu_lin_kernel = "bf16_cublas"
+        attn_layer_mib, mlp_layer_mib = 80.0, 288.0
+    else:
+        gpu_lin_kernel = "fp8_cutlass_tc" if gpu_prof.supports_native_fp8 else "ampere_w8a16_bf16_tc"
+        attn_layer_mib, mlp_layer_mib = 40.0, 144.0
+
+    # KV cache dtype: SM89+ supports native FP8 KV; SM100+ optionally NVFP4; SM80/86 Ampere uses lossless BF16 KV!
+    if gpu_prof.supports_native_nvfp4 and os.environ.get("SKYLET_BLACKWELL_NVFP4_KV", "0") == "1":
+        default_kv_dt = "nvfp4"
+    elif gpu_prof.supports_native_fp8:
+        default_kv_dt = "fp8"
+    else:
+        default_kv_dt = "bfloat16"
+    kv_cache_dtype = os.environ.get("SKYLET_DENSE_KV_DTYPE", default_kv_dt).strip()
+
+    # Host DRAM capacity tier (`16 GB` low_dram / `24-32 GB` medium_dram / `48-64+ GB` high_dram)
+    if dram_gib <= 22.0:
+        dram_tier = "low_dram"
+        vit_cache_cap = 4
+        host_enc_cap = 6
+    elif dram_gib <= 44.0:
+        dram_tier = "medium_dram"
+        vit_cache_cap = 8
+        host_enc_cap = 12
+    else:
+        dram_tier = "high_dram"
+        vit_cache_cap = 16
+        host_enc_cap = 24
+
+    vit_dtype_mode = (
+        "fp8"
+        if (quant_mode == "fp8" and gpu_prof.supports_native_fp8 and os.environ.get("SKYLET_FP8_VIT", "0") == "1")
+        else "bf16"
+    )
+
+    # Adaptive KV Cache memory, max_model_len, max_num_batched_tokens, and encoder_cache_size across VRAM budgets
+    is_bf16_kv = kv_cache_dtype in ("bfloat16", "bf16", "float16", "fp16", "auto")
+    if vram_mib <= 4608.0:
+        if is_bf16_kv:
+            # Ampere 4GB quota: ~8,192 BF16 KV tokens (`1,180 MiB`) + partial Resident Self-Attn + 2-slot Ring
+            kv_mib = 1180.0
+            rec_max_len = 8192
+        else:
+            kv_mib = 940.0
+            rec_max_len = 12800
+        rec_batched = 1536
+        rec_enc_cache = 3000
+    elif vram_mib <= 6656.0:
+        # 6 GB GPU tier (e.g. RTX 3050 6GB / RTX 4050 6GB)
+        kv_mib = 1820.0 if is_bf16_kv else 1180.0
+        rec_max_len = 12800 if is_bf16_kv else 16384
+        rec_batched = 2048
+        rec_enc_cache = 6144
+    elif vram_mib <= 9216.0:
+        # 8 GB GPU tier (e.g. RTX 3050 8GB / 3060 8GB / 3070 8GB / 4060 8GB / 5060 8GB)
+        kv_mib = 1920.0 if is_bf16_kv else 1536.0
+        rec_max_len = 13312 if is_bf16_kv else 20480
+        rec_batched = 4096
+        rec_enc_cache = 10500
+    elif vram_mib <= 13312.0:
+        # 10-12 GB GPU tier (e.g. RTX 3060 12GB / 3080 10-12GB / 4070 12GB / 5070 12GB)
+        kv_mib = 2400.0 if is_bf16_kv else 2048.0
+        rec_max_len = 16384 if is_bf16_kv else 28672
+        rec_batched = 4096
+        rec_enc_cache = 10500
+    elif vram_mib <= 18432.0:
+        # 16 GB GPU tier (e.g. RTX 4060 Ti 16GB / 4070 Ti Super / 4080 / 5070 Ti / 5080 / A4000)
+        kv_mib = 3072.0 if is_bf16_kv else 2816.0
+        rec_max_len = 20480 if is_bf16_kv else 32768
+        rec_batched = 6144
+        rec_enc_cache = 10500
+    else:
+        # 24 GB - 96+ GB Workstation / Server GPU tier (RTX 3090 / 4090 / 5090 / L4 / L20 / A100 / H20 / H100 / B200)
+        kv_mib = min(8192.0, max(3584.0, (vram_mib - 12288.0) * 0.35))
+        rec_max_len = 32768
+        rec_batched = 8192
+        rec_enc_cache = 12288
+
+    kv_bytes = int(os.environ.get("SKYLET_DENSE_KV_BYTES", str(int(kv_mib * 1024 * 1024))))
+    kv_mib_eff = kv_bytes / (1024.0 * 1024.0)
+
+    # Estimate resident Self-Attention & MLP layers
+    est_non_weight_mib = 1480.0 + kv_mib_eff + (rec_batched / 1536.0 - 1.0) * 42.0
+    avail_weights_mib = max(0.0, vram_mib - est_non_weight_mib)
+    est_res_attn = min(num_layers, max(0, int(avail_weights_mib // attn_layer_mib)))
+    rem_for_mlp = max(0.0, avail_weights_mib - est_res_attn * attn_layer_mib - 180.0)
+    est_res_mlp = min(num_layers, max(0, int(rem_for_mlp // mlp_layer_mib)))
+
+    raw_exec = os.environ.get("SKYLET_DENSE_EXEC_MODE", "auto").strip().lower()
+    if raw_exec in ("naive_4gb", "gpu_stream", "role_swap_coop"):
+        exec_mode = raw_exec
+    elif quant_mode != "fp8":
+        exec_mode = "gpu_stream"
+    else:
+        exec_mode = "role_swap_coop"
+
+    all_llm_gpu_resident = (est_res_attn >= num_layers) and (est_res_mlp >= num_layers) and (vram_mib >= 15360.0)
+    if vram_mib >= 20480.0 and all_llm_gpu_resident:
+        embed_mode = "gpu_resident"
+        ds_mode = "gpu_resident"
+    elif dram_tier == "low_dram":
+        embed_mode = "pageable_cpu_gather"
+        ds_mode = "pinned_host_stream"
+    else:
+        embed_mode = "pinned_uva_cpu_gather"
+        ds_mode = "pinned_host_stream"
+
+    coop_ratio = compute_adaptive_coop_split_ratio(cpu_prof, gpu_prof)
+    rec_spec_method = "none" if exec_mode == "naive_4gb" else "suffix"
+    rec_spec_k = 0 if exec_mode == "naive_4gb" else (6 if (est_res_mlp >= 18 or cpu_prof.moe_threads <= 4) else 8)
+
+    return DenseExecutionPlan(
+        quant_mode=quant_mode,
+        gpu_linear_kernel=gpu_lin_kernel,
+        exec_mode=exec_mode,
+        vit_dtype_mode=vit_dtype_mode,
+        kv_cache_dtype=kv_cache_dtype,
+        kv_cache_memory_bytes=kv_bytes,
+        recommended_max_model_len=rec_max_len,
+        recommended_max_num_batched_tokens=rec_batched,
+        recommended_encoder_cache_size=rec_enc_cache,
+        recommended_spec_method=rec_spec_method,
+        recommended_spec_tokens=rec_spec_k,
+        coop_split_ratio=coop_ratio,
+        est_resident_attn_layers=est_res_attn,
+        est_resident_mlp_layers=est_res_mlp,
+        host_dram_tier=dram_tier,
+        embed_offload_mode=embed_mode,
+        deepstack_offload_mode=ds_mode,
+        vit_feature_cache_entries=vit_cache_cap,
+        host_encoder_cache_entries=host_enc_cap,
+        preseed_suffix_corpus=(exec_mode != "naive_4gb"),
+        compact_mlp_ring=(exec_mode == "role_swap_coop" and quant_mode == "fp8"),
+    )
+
+
+def build_hardware_profile(device_index: int = 0) -> HardwareProfile:
+    cpu_prof = discover_cpu_profile()
+    meas_bw = cpu_prof.measured_mem_bw_gbs
+    sim_bw = cpu_prof.simulated_ddr_bw_gbs
+    eff_bw = cpu_prof.effective_mem_bw_gbs
+    bw_tier = cpu_prof.mem_bw_tier
+    cfg_max_cores = cpu_prof.configured_max_cores
+    total_phys_cores = cpu_prof.total_physical_cores
+    moe_threads = cpu_prof.moe_threads
+    rt_threads = cpu_prof.runtime_threads
+    host_ram_gib = cpu_prof.host_total_ram_gib
+    cfg_host_lim_gib = cpu_prof.configured_host_mem_limit_gib
+    eff_isa = cpu_prof.effective_isa
+    forced_isa = cpu_prof.forced_isa
+    l3_mib = cpu_prof.l3_shared_mib
 
     gpu_prof = detect_gpu_profile(device_index=device_index)
 
@@ -611,24 +860,26 @@ def build_hardware_profile(device_index: int = 0) -> HardwareProfile:
         l3_streaming_nta_prefetch=l3_nta,
     )
 
+    dense_plan = build_dense_execution_plan(cpu_prof, gpu_prof)
+
     sim_notes: list[str] = []
     if forced_isa:
         sim_notes.append(f"CPU ISA forced via SKYLET_FORCE_CPU_ISA={forced_isa} -> executing '{eff_isa}' kernel unit only.")
     if gpu_prof.forced_tier:
         sim_notes.append(
             f"GPU tier forced via SKYLET_FORCE_GPU_TIER={gpu_prof.forced_tier} -> "
-            f"'{gpu_prof.effective_tier}' ({gpu_dense_mode}, kv={kv_cache_dtype})."
+            f"'{gpu_prof.effective_tier}' (moe_dense={gpu_dense_mode}, dense_vlm={dense_plan.gpu_linear_kernel}, kv={dense_plan.kv_cache_dtype})."
         )
     if cfg_max_cores < total_phys_cores:
-        sim_notes.append(f"CPU physical cores capped to {cfg_max_cores}/{total_phys_cores} ({moe_threads} MoE + {rt_threads} Runtime).")
+        sim_notes.append(f"CPU physical cores capped to {cfg_max_cores}/{total_phys_cores} ({moe_threads} Compute + {rt_threads} Runtime).")
     if vram_mib < gpu_prof.physical_total_vram_mib:
         sim_notes.append(f"GPU physical VRAM capped via PyTorch quota + 10Hz NVML auditor to {vram_mib:.1f}/{gpu_prof.physical_total_vram_mib:.1f} MiB.")
     if cfg_host_lim_gib < host_ram_gib:
-        sim_notes.append(f"Host DRAM budget capped to {cfg_host_lim_gib:.1f} GiB (PLE mode={ple_mode}).")
+        sim_notes.append(f"Host DRAM budget capped to {cfg_host_lim_gib:.1f} GiB (PLE={ple_mode}, DenseDRAM={dense_plan.host_dram_tier}).")
     if sim_bw is not None:
         sim_notes.append(f"DRAM cold-expert read bandwidth paced to {sim_bw:.1f} GB/s via SKYLET_SIM_DDR_BW_GBS.")
 
-    return HardwareProfile(cpu=cpu_prof, gpu=gpu_prof, plan=plan, simulation_notes=sim_notes)
+    return HardwareProfile(cpu=cpu_prof, gpu=gpu_prof, plan=plan, dense_plan=dense_plan, simulation_notes=sim_notes)
 
 
 if __name__ == "__main__":

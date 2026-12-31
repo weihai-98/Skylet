@@ -47,6 +47,10 @@ from skylet.paths import (  # noqa: E402
 
 QWEN4_REPO = "Qwen/Qwen4-35B-A3B-FP8"
 QWEN38_REPO = "Qwen/Qwen3.8-27B"
+GUI_OWL_REPOS = {
+    "gui-owl-8b-instruct": ("mPLUG/GUI-Owl-1.5-8B-Instruct", "GUI-Owl-1.5-8B-Instruct"),
+    "gui-owl-8b-think": ("mPLUG/GUI-Owl-1.5-8B-Think", "GUI-Owl-1.5-8B-Think"),
+}
 QWEN38_TOKENIZER_FILES = (
     "tokenizer.json",
     "tokenizer_config.json",
@@ -155,12 +159,39 @@ def prepare_audio_frontend(model_root: Path) -> None:
         print(f"      [WARN] silero_vad import warning: {exc}", flush=True)
 
 
+def download_gui_owl_models(model_root: Path, cache_dir: Path, family: str, override_dir: str = "") -> list[Path]:
+    from huggingface_hub import snapshot_download
+
+    os.environ.setdefault("HF_HOME", str(cache_dir / "huggingface"))
+    os.environ.setdefault("HF_HUB_ENABLE_HF_TRANSFER", "1")
+    keys = ["gui-owl-8b-instruct", "gui-owl-8b-think"] if family == "gui-owl-8b-both" else [family]
+    downloaded: list[Path] = []
+    for k in keys:
+        repo_id, subdir = GUI_OWL_REPOS[k]
+        dst = Path(override_dir).expanduser().resolve() if (override_dir and len(keys) == 1) else (model_root / subdir)
+        dst.mkdir(parents=True, exist_ok=True)
+        print(f"[GUI-Owl] Downloading `{repo_id}` -> {dst} ...", flush=True)
+        snapshot_download(
+            repo_id=repo_id,
+            local_dir=str(dst),
+            ignore_patterns=["*.msgpack", "*.h5"],
+        )
+        downloaded.append(dst)
+    return downloaded
+
+
 def main() -> None:
-    ap = argparse.ArgumentParser(description="Download & pack Qwen4-35B-A3B weights for Skylet")
+    ap = argparse.ArgumentParser(description="Download & pack Qwen4-35B-A3B or GUI-Owl-1.5-8B-Instruct/Think weights for Skylet")
+    ap.add_argument(
+        "--model-family",
+        choices=["qwen4-35b", "gui-owl-8b-instruct", "gui-owl-8b-think", "gui-owl-8b-both"],
+        default="qwen4-35b",
+        help="Model family to download/prepare (default: qwen4-35b)",
+    )
     ap.add_argument("--model-root", default="", help="Root directory for models (default: $SKYLET_MODEL_ROOT or ../models)")
-    ap.add_argument("--model-dir", default="", help="Override Qwen4-35B-A3B-FP8 directory")
-    ap.add_argument("--moe-dtype", choices=["int4", "fp8", "both", "none"], default="int4", help="CPU MoE format to pack (default: int4)")
-    ap.add_argument("--skip-download", action="store_true", help="Use an already-downloaded Qwen4-35B-A3B-FP8 directory")
+    ap.add_argument("--model-dir", default="", help="Override target model directory")
+    ap.add_argument("--moe-dtype", choices=["int4", "fp8", "both", "none"], default="int4", help="CPU MoE format to pack for Qwen4-35B-A3B (default: int4)")
+    ap.add_argument("--skip-download", action="store_true", help="Use an already-downloaded base checkpoint directory")
     ap.add_argument("--skip-audio", action="store_true", help="Skip downloading SenseVoice-Small speech frontend")
     ap.add_argument("--verify-layers", default="0,19,39", help="Layer indices for forward cosine verification")
     args = ap.parse_args()
@@ -168,6 +199,17 @@ def main() -> None:
     model_root = Path(args.model_root).expanduser().resolve() if args.model_root else default_model_root()
     os.environ["SKYLET_MODEL_ROOT"] = str(model_root)
     cache_dir = default_cache_dir()
+
+    if args.model_family != "qwen4-35b":
+        dirs = download_gui_owl_models(model_root, cache_dir, args.model_family, override_dir=args.model_dir)
+        print("=" * 72)
+        print(" [SUCCESS] GUI-Owl-1.5-8B weights are ready for Skylet Dense Offload!")
+        for d in dirs:
+            print(f"   Model Dir  : {d}")
+        print(f"   Launch API : skylet serve-openai --model {dirs[0]} --vram-limit-gb 4")
+        print("=" * 72)
+        return
+
     model_dir = Path(args.model_dir).expanduser().resolve() if args.model_dir else default_model_dir()
 
     assemble_base_model_and_safe_tokenizer(model_dir, cache_dir, skip_download=args.skip_download)

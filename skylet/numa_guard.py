@@ -198,15 +198,19 @@ def select_core_partition(
 
     if max_cores is None:
         raw_mc = os.environ.get("SKYLET_MAX_CORES", "").strip().lower()
-        if not raw_mc or raw_mc == "auto":
+        if raw_mc in ("", "auto", "full", "max", "all", "none", "unbounded", "0"):
             max_cores = max(2, len(distinct_allowed_phys))
         else:
-            max_cores = int(raw_mc)
+            parsed_mc = int(float(raw_mc))
+            max_cores = max(2, len(distinct_allowed_phys)) if parsed_mc <= 0 else parsed_mc
     max_cores = max(2, max_cores)
 
     if moe_threads is None:
-        raw_mt = os.environ.get("SKYLET_MOE_THREADS", os.environ.get("SKYLET_AMX_THREADS", "")).strip().lower()
-        if raw_mt and raw_mt != "auto" and raw_mt.isdigit():
+        raw_mt = os.environ.get(
+            "SKYLET_COMPUTE_THREADS",
+            os.environ.get("SKYLET_MOE_THREADS", os.environ.get("SKYLET_AMX_THREADS", "")),
+        ).strip().lower()
+        if raw_mt and raw_mt not in ("auto", "0") and raw_mt.isdigit():
             moe_threads = int(raw_mt)
 
     numa_node = detect_gpu_numa_node(0) if prefer_numa_node is None else prefer_numa_node

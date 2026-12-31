@@ -287,7 +287,9 @@ def resolve_hot_experts_per_layer(moe_dtype: str) -> int:
     # Automatic VRAM-slack calculation when `SKYLET_HOT_EXPERTS_PER_LAYER=auto`
     if raw != "auto":
         return 0
-    hard_vram_mib = float(os.environ.get("SKYLET_HARD_VRAM_MIB", "8192.0"))
+    from skylet.vram_guard import resolve_configured_vram_limit_mib
+
+    hard_vram_mib = resolve_configured_vram_limit_mib()
     gpu_tier = os.environ.get("SKYLET_GPU_TIER", "").strip().lower()
     # Reserve conservative static model + KV + CUDA Graph working budget before filling slack
     base_reserve_mib = 5850.0 if gpu_tier == "ampere_w4a16" else 6350.0

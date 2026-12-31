@@ -99,8 +99,22 @@ def _resolve_gpu_tier() -> str:
         os.environ.get("SKYLET_FORCE_GPU_TIER", "").strip().lower()
         or os.environ.get("SKYLET_GPU_TIER", "").strip().lower()
     )
-    if forced in ("ampere_w4a16", "ada_hopper_fp8", "blackwell_fp8"):
-        return forced
+    alias_map = {
+        "ampere_w4a16": "ampere_w4a16",
+        "w4a16": "ampere_w4a16",
+        "rtx30": "ampere_w4a16",
+        "sm86": "ampere_w4a16",
+        "ada_hopper_fp8": "ada_hopper_fp8",
+        "fp8_tensorcore": "ada_hopper_fp8",
+        "ada_fp8": "ada_hopper_fp8",
+        "hopper_fp8": "ada_hopper_fp8",
+        "rtx40": "ada_hopper_fp8",
+        "blackwell_fp8": "blackwell_fp8",
+        "blackwell": "blackwell_fp8",
+        "rtx50": "blackwell_fp8",
+    }
+    if forced in alias_map:
+        return alias_map[forced]
     if torch.cuda.is_available():
         major, minor = torch.cuda.get_device_capability(0)
         if (major, minor) >= (10, 0):
@@ -330,11 +344,59 @@ def _build_3state_visual_mm_mask(
     return mm_fg_default
 
 
+def _is_dense_offload_target() -> bool:
+    """Detect whether the target model is a Dense VLM (`Qwen3VLForConditionalGeneration` / `qwen3_vl`)
+    without initializing CUDA (`0 MiB` MainProcess GPU footprint) and without affecting `Qwen4Exp` MoE."""
+    import json
+    import sys
+
+    explicit = os.environ.get("SKYLET_DENSE_OFFLOAD", "").strip().lower()
+    if explicit in ("1", "true", "yes"):
+        return True
+    if explicit in ("0", "false", "no"):
+        return False
+
+    candidates: list[str] = []
+    for env_k in ("MODEL_DIR", "SKYLET_MODEL_DIR"):
+        v = os.environ.get(env_k, "").strip()
+        if v:
+            candidates.append(v)
+    for arg in sys.argv[1:]:
+        if arg and not arg.startswith("-"):
+            candidates.append(arg)
+        elif arg.startswith("--model="):
+            candidates.append(arg.split("=", 1)[1])
+
+    for cand in candidates:
+        cfg_p = Path(cand) / "config.json"
+        if not cfg_p.is_file():
+            continue
+        try:
+            cfg = json.loads(cfg_p.read_text(encoding="utf-8"))
+        except Exception:
+            continue
+        archs = cfg.get("architectures") or []
+        model_type = str(cfg.get("model_type") or "").lower()
+        if "Qwen4ExpForConditionalGeneration" in archs or model_type.startswith("qwen4"):
+            return False
+        if "Qwen3VLForConditionalGeneration" in archs or model_type in ("qwen3_vl", "qwen2_5_vl"):
+            os.environ["SKYLET_DENSE_OFFLOAD"] = "1"
+            os.environ.setdefault("MODEL_DIR", str(Path(cand).resolve()))
+            return True
+    return False
+
+
 def install_skylet_patches() -> None:
     global _INSTALLED
     if _INSTALLED or os.environ.get("SKYLET_ENABLE_PLUGIN") != "1":
         return
     _INSTALLED = True
+
+    if _is_dense_offload_target():
+        from skylet.vllm_plugin.dense_offload import install_skylet_dense_patches
+
+        install_skylet_dense_patches()
+        return
 
     os.environ.setdefault("VLLM_RELOAD_MODE", "layerwise")
     os.environ.setdefault("VLLM_SPARSE_INDEXER_MAX_LOGITS_MB", "32")
@@ -404,7 +466,7 @@ def install_skylet_patches() -> None:
             os.sched_setaffinity(0, {part.runtime_cores[0]})
         except Exception:
             pass
-        hard_limit = resolve_configured_vram_limit_mib(self.local_rank)
+        hard_limit = resolve_configured_vram_limit_mib(device_index=self.local_rank)
         default_margin = "950.0" if use_w4a16_gpu else "1320.0"
         safety_margin = float(os.environ.get("SKYLET_SAFETY_MARGIN_MIB", default_margin))
         qinfo = apply_vram_quota(

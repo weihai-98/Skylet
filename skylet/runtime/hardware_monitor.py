@@ -69,9 +69,13 @@ def resolve_monitored_nvml_handles() -> list[tuple[int, Any, str]]:
 
 
 def audit_job_tree(root_pid: int, cpu_to_phys: dict[int, tuple[int, int]]) -> tuple[list[int], int, float]:
-    """Return (sorted_logical_cpus, distinct_physical_cores, total_job_tree_rss_mib)."""
+    """Return (sorted_logical_cpus, distinct_physical_cores, total_job_tree_physical_dram_mib).
+
+    Uses Linux Proportional Set Size (`pss` via `/proc/<pid>/smaps_rollup`) when available so shared
+    read-only libraries (`libtorch_cuda.so`, `libcublas.so`) mapped by both `APIServer` and `EngineCore`
+    are counted once (true physical DRAM occupancy) instead of double-counted."""
     logical_union: set[int] = set()
-    rss_bytes = 0
+    dram_bytes = 0
     seen_pids: set[int] = set()
     try:
         root = psutil.Process(root_pid)
@@ -89,11 +93,27 @@ def audit_job_tree(root_pid: int, cpu_to_phys: dict[int, tuple[int, int]]) -> tu
         except Exception:
             pass
         try:
-            rss_bytes += int(p.memory_info().rss)
+            full_mem = p.memory_full_info()
+            dram_bytes += int(getattr(full_mem, "pss", full_mem.rss))
         except Exception:
-            pass
+            try:
+                dram_bytes += int(p.memory_info().rss)
+            except Exception:
+                pass
     phys_set = {cpu_to_phys.get(c, (-1, c)) for c in logical_union}
-    return sorted(logical_union), len(phys_set), round(rss_bytes / (1024.0 * 1024.0), 2)
+    return sorted(logical_union), len(phys_set), round(dram_bytes / (1024.0 * 1024.0), 2)
+
+
+def _is_auto_tok(val: Any) -> bool:
+    if val is None:
+        return True
+    s = str(val).strip().lower()
+    if s in ("", "auto", "full", "max", "all", "none", "unbounded", "0", "0.0"):
+        return True
+    try:
+        return float(s) <= 0.0
+    except ValueError:
+        return False
 
 
 def main() -> None:
@@ -103,13 +123,30 @@ def main() -> None:
     ap.add_argument("--run-id", default="")
     ap.add_argument("--root-pid", type=int, default=os.getppid(), help="Root PID of job tree to audit")
     ap.add_argument("--interval-ms", type=int, default=100)
-    ap.add_argument("--vram-limit-mib", type=float, default=float(os.environ.get("SKYLET_HARD_VRAM_MIB", "8192.0")))
-    ap.add_argument("--cpu-core-limit", type=int, default=int(os.environ.get("SKYLET_MAX_CORES", "12")))
+    ap.add_argument(
+        "--vram-limit-mib",
+        default=None,
+        help="GPU physical VRAM ceiling in MiB, or 'auto' for full GPU physical VRAM",
+    )
+    ap.add_argument(
+        "--vram-limit-gb",
+        default=None,
+        help="GPU physical VRAM ceiling in GiB, or 'auto' (convenience alternative to --vram-limit-mib)",
+    )
+    ap.add_argument(
+        "--cpu-core-limit",
+        default=None,
+        help="Physical CPU core ceiling (e.g. 6, 8, 12, 16, or 'auto' for all physical cores)",
+    )
     ap.add_argument(
         "--host-mem-limit-mib",
-        type=float,
-        default=float(os.environ.get("SKYLET_HOST_MEM_LIMIT_GB", "0")) * 1024.0,
-        help="Optional job process-tree RSS limit in MiB (e.g. 65536.0 for 64 GiB; 0 = unbounded)",
+        default=None,
+        help="Optional job process-tree RSS limit in MiB (e.g. 65536.0 for 64 GiB, or 'auto' / 0 for unbounded)",
+    )
+    ap.add_argument(
+        "--host-mem-limit-gb",
+        default=None,
+        help="Optional job process-tree RSS limit in GiB (e.g. 16, 32, 64, or 'auto')",
     )
     args = ap.parse_args()
 
@@ -131,6 +168,42 @@ def main() -> None:
     for pk, lcpus in phys_map.items():
         for lc in lcpus:
             cpu_to_phys[lc] = pk
+
+    # Resolve effective VRAM, CPU physical core, and Host DRAM RSS ceilings (handling numeric values & "auto"!)
+    phys_gpu_tot_mib = 0.0
+    for _, h, _ in handles:
+        try:
+            phys_gpu_tot_mib = max(phys_gpu_tot_mib, round(pynvml.nvmlDeviceGetMemoryInfo(h).total / (1024.0 * 1024.0), 2))
+        except Exception:
+            pass
+    if phys_gpu_tot_mib <= 0.0:
+        phys_gpu_tot_mib = 98304.0
+
+    raw_vmib = args.vram_limit_mib if args.vram_limit_mib is not None else os.environ.get("SKYLET_HARD_VRAM_MIB")
+    raw_vgb = args.vram_limit_gb if args.vram_limit_gb is not None else os.environ.get("SKYLET_VRAM_LIMIT_GB")
+    if raw_vmib is not None and str(raw_vmib).strip() != "":
+        eff_vram_limit_mib = phys_gpu_tot_mib if _is_auto_tok(raw_vmib) else float(raw_vmib)
+    elif raw_vgb is not None and str(raw_vgb).strip() != "":
+        eff_vram_limit_mib = phys_gpu_tot_mib if _is_auto_tok(raw_vgb) else float(raw_vgb) * 1024.0
+    else:
+        eff_vram_limit_mib = phys_gpu_tot_mib
+
+    total_phys_cores = max(1, len(phys_map))
+    raw_cc = args.cpu_core_limit if args.cpu_core_limit is not None else os.environ.get("SKYLET_MAX_CORES", "auto")
+    eff_cpu_core_limit = total_phys_cores if _is_auto_tok(raw_cc) else max(1, int(float(raw_cc)))
+
+    raw_hmib = args.host_mem_limit_mib
+    raw_hgb = args.host_mem_limit_gb if args.host_mem_limit_gb is not None else os.environ.get("SKYLET_HOST_MEM_LIMIT_GB", "auto")
+    if raw_hmib is not None and str(raw_hmib).strip() != "":
+        eff_host_mem_limit_mib = 0.0 if _is_auto_tok(raw_hmib) else float(raw_hmib)
+    elif raw_hgb is not None and str(raw_hgb).strip() != "":
+        eff_host_mem_limit_mib = 0.0 if _is_auto_tok(raw_hgb) else float(raw_hgb) * 1024.0
+    else:
+        eff_host_mem_limit_mib = 0.0
+
+    args.vram_limit_mib = eff_vram_limit_mib
+    args.cpu_core_limit = eff_cpu_core_limit
+    args.host_mem_limit_mib = eff_host_mem_limit_mib
 
     psutil.cpu_percent(interval=None)
     interval_s = max(0.02, args.interval_ms / 1000.0)

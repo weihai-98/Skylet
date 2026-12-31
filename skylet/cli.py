@@ -24,6 +24,7 @@ from skylet.paths import (
     AIM_TRAINER_HTML,
     PROTOCOL_DIR,
     REPO_ROOT,
+    default_dense_model_dir,
     default_model_dir,
     default_model_root,
     default_moe_dir,
@@ -32,8 +33,56 @@ from skylet.paths import (
 )
 
 
+def _apply_resource_cli_overrides_to_env(args: argparse.Namespace, env: dict[str, str]) -> None:
+    """Propagate user-specified `(VRAM, CPU cores, Compute threads, Host DRAM, ISA, GPU tier)` flags into `env`.
+    When omitted, preserves existing `SKYLET_*` environment variables or defaults to `"auto"` (full machine hardware)."""
+    if getattr(args, "hard_vram_mib", None) is not None:
+        env["SKYLET_HARD_VRAM_MIB"] = str(args.hard_vram_mib).strip()
+        env.pop("SKYLET_VRAM_LIMIT_GB", None)
+    elif getattr(args, "vram_limit_gb", None) is not None:
+        v_str = str(args.vram_limit_gb).strip()
+        env["SKYLET_VRAM_LIMIT_GB"] = v_str
+        if v_str.lower() in ("auto", "full", "max", "0", "0.0", "none", "unbounded"):
+            env["SKYLET_HARD_VRAM_MIB"] = "auto"
+        else:
+            env["SKYLET_HARD_VRAM_MIB"] = str(round(float(v_str) * 1024.0, 1))
+
+    if getattr(args, "max_cores", None) is not None:
+        env["SKYLET_MAX_CORES"] = str(args.max_cores).strip()
+    if getattr(args, "compute_threads", None) is not None:
+        ct = str(args.compute_threads).strip()
+        if ct and ct.lower() != "auto":
+            env["SKYLET_COMPUTE_THREADS"] = ct
+            env["SKYLET_MOE_THREADS"] = ct
+        else:
+            env.pop("SKYLET_COMPUTE_THREADS", None)
+            env.pop("SKYLET_MOE_THREADS", None)
+    if getattr(args, "host_mem_limit_gb", None) is not None:
+        env["SKYLET_HOST_MEM_LIMIT_GB"] = str(args.host_mem_limit_gb).strip()
+    if getattr(args, "force_cpu_isa", None) is not None:
+        env["SKYLET_FORCE_CPU_ISA"] = str(args.force_cpu_isa).strip()
+    if getattr(args, "force_gpu_tier", None) is not None:
+        env["SKYLET_FORCE_GPU_TIER"] = str(args.force_gpu_tier).strip()
+
+
+def _has_visible_nvidia_gpu_no_cuda_init() -> bool:
+    """Check GPU presence via NVML without initializing a CUDA driver context in MainProcess."""
+    vis = os.environ.get("CUDA_VISIBLE_DEVICES", None)
+    if vis is not None and vis.strip() in ("", "-1", "none", "NoDevFiles"):
+        return False
+    try:
+        import pynvml
+
+        pynvml.nvmlInit()
+        return pynvml.nvmlDeviceGetCount() > 0
+    except Exception:
+        return Path("/dev/nvidiactl").exists()
+
+
 def cmd_doctor(args: argparse.Namespace) -> int:
-    from skylet.hw_capabilities import build_hardware_profile
+    from skylet.hw_capabilities import build_hardware_profile, discover_cpu_profile
+
+    _apply_resource_cli_overrides_to_env(args, os.environ)
 
     report: dict = {
         "skylet_version": __version__,
@@ -48,60 +97,92 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         },
     }
 
-    # Check PyTorch & compiled 5-ISA C++20 MoE kernel
+    # Check PyTorch & compiled 5-ISA C++20 MoE + Dense kernels
     prof = None
+    cpu_prof_only = None
     try:
         import torch
 
-        report["pytorch"] = {"version": torch.__version__, "cuda_available": torch.cuda.is_available()}
-        if torch.cuda.is_available():
+        has_gpu = _has_visible_nvidia_gpu_no_cuda_init() or torch.cuda.is_available()
+        report["pytorch"] = {"version": torch.__version__, "cuda_available": has_gpu}
+        if has_gpu:
             prof = build_hardware_profile(0)
             report["hardware_profile"] = prof.to_dict()
         else:
-            report["cpu_profile"] = build_hardware_profile(0).to_dict()["cpu"]
+            cpu_prof_only = discover_cpu_profile()
+            report["cpu_profile"] = cpu_prof_only.__dict__
     except Exception as exc:
         report["hardware_probe_error"] = str(exc)
 
+    eff_force_isa = (
+        prof.cpu.effective_isa
+        if prof is not None
+        else (cpu_prof_only.effective_isa if cpu_prof_only is not None else os.environ.get("SKYLET_FORCE_CPU_ISA", "auto"))
+    )
+    allowed_core0 = sorted(os.sched_getaffinity(0))[0]
     cpp_isa = None
     cpp_err = None
     try:
         from skylet import skylet_moe_ext
 
-        eng = skylet_moe_ext.SkyletMoEEngine(num_layers=1, num_experts=16, core_ids=[0])
+        eng = skylet_moe_ext.SkyletMoEEngine(num_layers=1, num_experts=16, core_ids=[allowed_core0], force_isa=eff_force_isa)
         cpp_isa = eng.active_isa()
     except Exception as exc:
         cpp_err = str(exc)
     report["cpp_5isa_kernel"] = {"loaded": cpp_isa is not None, "active_isa": cpp_isa, "error": cpp_err}
 
+    dense_isa = None
+    dense_err = None
+    try:
+        from skylet import skylet_dense_ext
+
+        d_eng = skylet_dense_ext.SkyletDenseEngine(
+            max_mlp_slots=1,
+            max_linear_slots=1,
+            core_ids=[allowed_core0],
+            force_isa=eff_force_isa,
+        )
+        dense_isa = d_eng.active_isa()
+    except Exception as exc:
+        dense_err = str(exc)
+    report["cpp_dense_kernel"] = {"loaded": dense_isa is not None, "active_isa": dense_isa, "error": dense_err}
+
     if args.json:
         print(json.dumps(report, indent=2, ensure_ascii=False))
         return 0
 
-    print("=" * 72)
-    print(f"  Skylet v{__version__} — Hardware & Runtime Diagnostic (`skylet doctor`)")
-    print("=" * 72)
+    print("=" * 78)
+    print(f"  Skylet v{__version__} — Multi-Hardware & Resource Quota Diagnostic (`skylet doctor`)")
+    print("=" * 78)
     print(f"  Repo Root        : {report['repo_root']}")
     print(f"  Model Root       : {report['model_root']}")
     print(f"  Python           : {sys.executable.split()[0]} ({sys.version.split()[0]})")
     print(f"  C++20 5-ISA MoE  : {'OK (active_isa=' + cpp_isa + ', 0 SIGILL)' if cpp_isa else 'NOT BUILT (' + str(cpp_err) + ')'}")
+    print(f"  C++20 5-ISA Dense: {'OK (active_isa=' + dense_isa + ', 0 SIGILL)' if dense_isa else 'NOT BUILT (' + str(dense_err) + ')'}")
     livenet_ok = report["binaries"]["liblivenet_so"]
     print(f"  QUIC Transport   : {'OK (' + livenet_ok + ')' if livenet_ok else 'MISSING (run bash scripts/install.sh)'}")
     print(f"  Xvfb / ffmpeg    : Xvfb={report['binaries']['Xvfb'] or 'MISSING'} | ffmpeg={report['binaries']['ffmpeg'] or 'MISSING'}")
 
     if prof is not None:
-        print("-" * 72)
+        dp = prof.dense_plan
+        print("-" * 78)
         print(f"  Detected GPU     : {prof.gpu.name} (SM{prof.gpu.sm_arch}, {prof.gpu.physical_total_vram_mib / 1024:.2f} GiB physical)")
-        print(f"  GPU Budget & Tier: <= {prof.gpu.configured_vram_limit_mib / 1024:.2f} GiB VRAM -> `{prof.gpu.effective_tier}` ({prof.plan.gpu_dense_mode})")
+        print(f"  GPU VRAM Limit   : <= {prof.gpu.configured_vram_limit_mib / 1024:.2f} GiB ({prof.gpu.configured_vram_limit_mib:.0f} MiB) -> `{prof.gpu.effective_tier}`")
         print(f"  Detected CPU     : {prof.cpu.brand} ({prof.cpu.allowed_physical_cores} physical cores, `{prof.cpu.topology_kind}`)")
-        print(f"  CPU Core Budget  : <= {prof.cpu.configured_max_cores} cores ({prof.cpu.moe_threads} MoE + {prof.cpu.runtime_threads} Runtime) -> `{prof.cpu.effective_isa}`")
-        print(f"  Host DRAM Guard  : {prof.cpu.host_total_ram_gib:.1f} GiB total (cap <= {prof.cpu.configured_host_mem_limit_gib:.1f} GiB, PLE={prof.plan.ple_offload_mode})")
-        print(f"  MoE & Speculative: CPU MoE=`{prof.plan.moe_dtype}` | MTP-k={prof.plan.recommended_mtp_k} | Hot-Experts/Layer={prof.plan.gpu_hot_experts_per_layer}")
+        print(f"  CPU Core Limit   : <= {prof.cpu.configured_max_cores} cores ({prof.cpu.moe_threads} Compute + {prof.cpu.runtime_threads} Runtime) -> `{prof.cpu.effective_isa}`")
+        print(f"  Host DRAM Limit  : <= {prof.cpu.configured_host_mem_limit_gib:.1f} / {prof.cpu.host_total_ram_gib:.1f} GiB ({prof.cpu.effective_mem_bw_gbs:.1f} GB/s `{prof.cpu.mem_bw_tier}`)")
+        print(f"  35B MoE Plan     : Dense=`{prof.plan.gpu_dense_mode}` | CPU_MoE=`{prof.plan.moe_dtype}` | KV=`{prof.plan.kv_cache_dtype}` | PLE=`{prof.plan.ple_offload_mode}` | MTP-k={prof.plan.recommended_mtp_k} | HotExp={prof.plan.gpu_hot_experts_per_layer}/L")
+        print(
+            f"  8B Dense VLM Plan: Kernel=`{dp.gpu_linear_kernel}` | KV=`{dp.kv_cache_dtype}` ({dp.kv_cache_memory_bytes / (1024**2):.0f} MiB, max_len={dp.recommended_max_model_len}) | "
+            f"EstRes={dp.est_resident_attn_layers}/36 Attn, {dp.est_resident_mlp_layers}/36 MLP | CoopSplit={dp.coop_split_ratio:.4f} | DRAM=`{dp.host_dram_tier}` (Embed=`{dp.embed_offload_mode}`)"
+        )
     elif "cpu_profile" in report:
         cp = report["cpu_profile"]
-        print("-" * 72)
-        print(f"  Detected CPU     : {cp['brand']} ({cp['allowed_physical_cores']} physical cores, ISA=`{cp['effective_isa']}`)")
+        print("-" * 78)
+        print(f"  Detected CPU     : {cp['brand']} ({cp['allowed_physical_cores']} physical cores, cap <= {cp['configured_max_cores']}C, ISA=`{cp['effective_isa']}`)")
+        print(f"  Host DRAM Limit  : <= {cp['configured_host_mem_limit_gib']:.1f} / {cp['host_total_ram_gib']:.1f} GiB")
         print("  Detected GPU     : No active CUDA GPU visible on this node (CPU-only diagnostic mode)")
-    print("=" * 72)
+    print("=" * 78)
     return 0
 
 
@@ -127,16 +208,21 @@ def cmd_serve(args: argparse.Namespace) -> int:
     env["LIVE_PORT"] = str(args.port)
     if moe_dtype in ("int4", "fp8"):
         env["SKYLET_MOE_DTYPE"] = moe_dtype
-    if args.vram_limit_gb:
-        env["SKYLET_VRAM_LIMIT_GB"] = str(args.vram_limit_gb)
-    if args.max_cores:
-        env["SKYLET_MAX_CORES"] = str(args.max_cores)
-    if args.host_mem_limit_gb:
-        env["SKYLET_HOST_MEM_LIMIT_GB"] = str(args.host_mem_limit_gb)
+    _apply_resource_cli_overrides_to_env(args, env)
+    env.setdefault("SKYLET_VRAM_LIMIT_GB", "auto")
+    env.setdefault("SKYLET_MAX_CORES", "auto")
+    env.setdefault("SKYLET_HOST_MEM_LIMIT_GB", "auto")
 
-    # Pre-seed environment so build_hardware_profile reflects user flags
+    # Pre-seed environment so build_hardware_profile reflects user flags, and enforce physical core cap before spawn
     os.environ.update({k: v for k, v in env.items() if k.startswith("SKYLET_")})
     prof = build_hardware_profile(0)
+    try:
+        from skylet.numa_guard import select_core_partition
+
+        part = select_core_partition()
+        os.sched_setaffinity(0, set(part.all_cores))
+    except Exception:
+        pass
 
     run_dir = Path(args.run_dir).expanduser().resolve()
     run_dir.mkdir(parents=True, exist_ok=True)
@@ -176,6 +262,155 @@ def cmd_serve(args: argparse.Namespace) -> int:
     cmd = [sys.executable, "-B", str(REPO_ROOT / "skylet" / "runtime" / "server.py"), str(run_dir), *vllm_args, *args.vllm_extra]
     print(f"[Skylet] Starting server on UDP/QUIC port {args.port} (tier={prof.gpu.effective_tier}, isa={prof.cpu.effective_isa}, moe={prof.plan.moe_dtype}) ...")
     return subprocess.call(cmd, env=env)
+
+
+def cmd_serve_openai(args: argparse.Namespace) -> int:
+    """Launch Skylet's OpenAI-compatible HTTP server (`vllm serve`) for Dense VLMs
+    (e.g. GUI-Owl-1.5-8B-Instruct / GUI-Owl-1.5-8B-Think) under ANY user-configured
+    `(GPU VRAM, CPU physical cores, Host DRAM)` budget (or `"auto"` for full hardware)."""
+    from skylet.hw_capabilities import build_hardware_profile
+
+    model_dir = Path(args.model).expanduser().resolve() if args.model else default_dense_model_dir()
+    served_name = args.served_model_name or model_dir.name
+    vllm_bin = str(Path(sys.executable).parent / "vllm")
+
+    env = dict(os.environ)
+    env["PYTHONDONTWRITEBYTECODE"] = "1"
+    env["SKYLET_ENABLE_PLUGIN"] = "1"
+    env["SKYLET_DENSE_OFFLOAD"] = "1"
+    env["MODEL_DIR"] = str(model_dir)
+    env["SKYLET_MODEL_DIR"] = str(model_dir)
+    _apply_resource_cli_overrides_to_env(args, env)
+    env.setdefault("SKYLET_VRAM_LIMIT_GB", "auto")
+    env.setdefault("SKYLET_MAX_CORES", "auto")
+    env.setdefault("SKYLET_HOST_MEM_LIMIT_GB", "auto")
+    if args.quant != "auto":
+        env["SKYLET_DENSE_QUANT"] = args.quant
+    if args.exec_mode != "auto":
+        env["SKYLET_DENSE_EXEC_MODE"] = args.exec_mode
+    if args.kv_cache_dtype != "auto":
+        env["SKYLET_DENSE_KV_DTYPE"] = args.kv_cache_dtype
+    env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+    env["no_proxy"] = "127.0.0.1,localhost,::1"
+    env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:False,max_split_size_mb:64")
+
+    # Resolve multi-hardware adaptive plan (NVML-based, zero MainProcess CUDA context!) & enforce core cap pre-exec
+    os.environ.update({k: v for k, v in env.items() if k.startswith("SKYLET_")})
+    prof = build_hardware_profile(0)
+    dp = prof.dense_plan
+    try:
+        from skylet.numa_guard import select_core_partition
+
+        part = select_core_partition()
+        os.sched_setaffinity(0, set(part.all_cores))
+        env["SKYLET_PINNED_NUMA_NODE"] = str(part.numa_node)
+        env["SKYLET_PINNED_ALL_CORES"] = part.all_csv
+        env["SKYLET_PINNED_AMX_CORES"] = part.amx_csv
+        env["SKYLET_PINNED_RUNTIME_CORES"] = part.runtime_csv
+        env["SKYLET_PINNED_TOPO_KIND"] = part.topology_kind
+    except Exception:
+        pass
+
+    eff_quant = dp.quant_mode if args.quant == "auto" else args.quant
+    eff_exec = dp.exec_mode if args.exec_mode == "auto" else args.exec_mode
+    eff_kv_dt = dp.kv_cache_dtype if args.kv_cache_dtype == "auto" else args.kv_cache_dtype
+    env["SKYLET_DENSE_QUANT"] = eff_quant
+    env["SKYLET_DENSE_EXEC_MODE"] = eff_exec
+    env["SKYLET_DENSE_KV_DTYPE"] = eff_kv_dt
+
+    py_path_parts = [str(REPO_ROOT / "site_bootstrap"), str(REPO_ROOT)]
+    if existing_pp := env.get("PYTHONPATH", ""):
+        py_path_parts.append(existing_pp)
+    env["PYTHONPATH"] = ":".join(py_path_parts)
+
+    eff_max_len = args.max_model_len if args.max_model_len is not None else dp.recommended_max_model_len
+    eff_max_batched = (
+        args.max_num_batched_tokens
+        if args.max_num_batched_tokens is not None
+        else dp.recommended_max_num_batched_tokens
+    )
+    eff_enc_cache = (
+        args.encoder_cache_size
+        if args.encoder_cache_size is not None
+        else dp.recommended_encoder_cache_size
+    )
+    if args.kv_cache_memory_bytes is not None:
+        eff_kv_bytes = args.kv_cache_memory_bytes
+    elif abs(prof.gpu.configured_vram_limit_mib - 4096.0) < 16.0 and eff_kv_dt == "fp8":
+        # Preserve exact proven 4GB benchmark KV anchor (`985,661,440` B for Skylet, `1,006,632,960` B for naive_4gb)
+        eff_kv_bytes = 1006632960 if eff_exec == "naive_4gb" else 985661440
+    else:
+        eff_kv_bytes = dp.kv_cache_memory_bytes
+
+    eff_spec_method = dp.recommended_spec_method if args.spec_method == "auto" else args.spec_method
+    eff_spec_tokens = args.num_spec_tokens if args.num_spec_tokens is not None else dp.recommended_spec_tokens
+
+    cmd = [
+        sys.executable,
+        "-B",
+        vllm_bin,
+        "serve",
+        str(model_dir),
+        "--host",
+        args.host,
+        "--port",
+        str(args.port),
+        "--served-model-name",
+        served_name,
+        "--dtype",
+        "bfloat16",
+        "--tensor-parallel-size",
+        "1",
+        "--enforce-eager",
+        "--kv-cache-dtype",
+        eff_kv_dt,
+        "--max-model-len",
+        str(eff_max_len),
+        "--max-num-seqs",
+        "1",
+        "--max-num-batched-tokens",
+        str(eff_max_batched),
+        "--encoder-cache-size",
+        str(eff_enc_cache),
+        "--kv-cache-memory",
+        str(eff_kv_bytes),
+        "--mm-processor-kwargs",
+        '{"size":{"longest_edge":3072000,"shortest_edge":65536}}',
+        "--limit-mm-per-prompt",
+        '{"image":5,"video":0}',
+        "--allowed-local-media-path",
+        "/",
+        "--enable-prefix-caching",
+        "--disable-flashinfer-autotune",
+    ]
+    if eff_spec_method != "none" and eff_spec_tokens > 0:
+        if eff_spec_method == "suffix":
+            spec_cfg = {
+                "method": "suffix",
+                "num_speculative_tokens": eff_spec_tokens,
+                "suffix_decoding_corpus_tokens": 32768,
+            }
+        else:
+            spec_cfg = {
+                "method": "ngram",
+                "num_speculative_tokens": eff_spec_tokens,
+                "prompt_lookup_min": 2,
+                "prompt_lookup_max": 5,
+            }
+        cmd.extend(["--speculative-config", json.dumps(spec_cfg)])
+    if args.vllm_extra:
+        cmd.extend(args.vllm_extra)
+
+    print(
+        f"[Skylet Dense OpenAI] Launching <= {prof.gpu.configured_vram_limit_mib / 1024.0:.2f} GiB VRAM / "
+        f"<= {prof.cpu.configured_max_cores}C ({prof.cpu.effective_isa}) / "
+        f"<= {prof.cpu.configured_host_mem_limit_gib:.1f} GiB DRAM server on "
+        f"http://{args.host}:{args.port}/v1 (tier={prof.gpu.effective_tier}, kernel={dp.gpu_linear_kernel}, "
+        f"kv={eff_kv_dt}, exec={eff_exec}, spec={eff_spec_method}:{eff_spec_tokens}) ...",
+        flush=True,
+    )
+    os.execvpe(cmd[0], cmd, env)
+    return 0
 
 
 def cmd_run(args: argparse.Namespace) -> int:
@@ -253,8 +488,46 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--version", action="version", version=f"skylet {__version__}")
     sub = ap.add_subparsers(dest="subcmd", required=True)
 
-    p_doc = sub.add_parser("doctor", help="Inspect CPU 5-ISA kernel, GPU track, DRAM guard & dependencies")
+    def _add_hw_quota_args(p: argparse.ArgumentParser) -> None:
+        p.add_argument(
+            "--vram-limit-gb",
+            default=None,
+            help="GPU physical VRAM limit in GiB (e.g. 4, 6, 8, 12, 16, 24, or 'auto' for full GPU; default: auto)",
+        )
+        p.add_argument(
+            "--hard-vram-mib",
+            default=None,
+            help="Exact GPU physical VRAM limit in MiB (e.g. 4096, 6144, 8192, or 'auto'; overrides --vram-limit-gb)",
+        )
+        p.add_argument(
+            "--max-cores",
+            default=None,
+            help="Physical CPU core limit (e.g. 4, 6, 8, 12, 16, or 'auto' for all allowed physical cores; default: auto)",
+        )
+        p.add_argument(
+            "--compute-threads",
+            default=None,
+            help="Explicit CPU MoE/Dense compute worker thread count (default: adaptive split)",
+        )
+        p.add_argument(
+            "--host-mem-limit-gb",
+            default=None,
+            help="Host DRAM budget in GiB (e.g. 16, 24, 32, 64, 128, or 'auto' for physical RAM; default: auto)",
+        )
+        p.add_argument(
+            "--force-cpu-isa",
+            default=None,
+            help="Optional ISA override for cross-platform verification (auto, amx, avx512_bf16, avx512_vnni, avx_vnni, avx2)",
+        )
+        p.add_argument(
+            "--force-gpu-tier",
+            default=None,
+            help="Optional GPU tier override (auto, ampere_w4a16, ada_hopper_fp8, blackwell_fp8)",
+        )
+
+    p_doc = sub.add_parser("doctor", help="Inspect CPU 5-ISA kernels, GPU track, DRAM tier & adaptive execution plans")
     p_doc.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
+    _add_hw_quota_args(p_doc)
     p_doc.set_defaults(func=cmd_doctor)
 
     p_prep = sub.add_parser("prepare-weights", help="Download Qwen4-35B-A3B-FP8 + Qwen3.8-27B tokenizer & pack CPU MoE shards")
@@ -265,15 +538,31 @@ def main(argv: list[str] | None = None) -> int:
     p_srv.add_argument("--model", default="", help="Path to Qwen4-35B-A3B-FP8 directory")
     p_srv.add_argument("--moe-dir", default="", help="Path to packed Skylet CPU MoE shards (.amx4 or .fp8e)")
     p_srv.add_argument("--moe-dtype", choices=["auto", "int4", "fp8"], default="int4")
-    p_srv.add_argument("--vram-limit-gb", type=float, default=8.0, help="Hard physical GPU VRAM limit in GiB (default: 8.0)")
-    p_srv.add_argument("--max-cores", default="12", help="Physical CPU core cap (e.g. 8, 12, 16, or auto)")
-    p_srv.add_argument("--host-mem-limit-gb", type=float, default=64.0, help="Host DRAM cap in GiB (default: 64.0)")
+    _add_hw_quota_args(p_srv)
     p_srv.add_argument("--mtp-k", type=int, default=None, help="Override MTP speculative token count (default: adaptive)")
     p_srv.add_argument("--max-model-len", type=int, default=None)
     p_srv.add_argument("--port", type=int, default=9000, help="QUIC UDP listen port (default: 9000)")
     p_srv.add_argument("--run-dir", default=".build/server_run", help="Server coordination & session log directory")
     p_srv.add_argument("vllm_extra", nargs=argparse.REMAINDER, help="Extra arguments forwarded to vLLM AsyncEngineArgs")
     p_srv.set_defaults(func=cmd_serve)
+
+    p_oai = sub.add_parser("serve-openai", help="Start Skylet's OpenAI-compatible multi-hardware Dense VLM server (`vllm serve`)")
+    p_oai.add_argument("--model", default="", help="Path to Dense VLM directory (e.g. GUI-Owl-1.5-8B-Instruct or GUI-Owl-1.5-8B-Think)")
+    p_oai.add_argument("--served-model-name", default="")
+    p_oai.add_argument("--host", default="127.0.0.1")
+    p_oai.add_argument("--port", type=int, default=8000)
+    _add_hw_quota_args(p_oai)
+    p_oai.add_argument("--quant", choices=["auto", "fp8", "int4", "bf16"], default="auto")
+    p_oai.add_argument("--exec-mode", choices=["auto", "role_swap_coop", "gpu_stream", "naive_4gb"], default="auto")
+    p_oai.add_argument("--kv-cache-dtype", choices=["auto", "fp8", "bfloat16", "nvfp4"], default="auto")
+    p_oai.add_argument("--spec-method", choices=["auto", "none", "suffix", "ngram"], default="auto")
+    p_oai.add_argument("--num-spec-tokens", type=int, default=None)
+    p_oai.add_argument("--max-model-len", type=int, default=None)
+    p_oai.add_argument("--max-num-batched-tokens", type=int, default=None)
+    p_oai.add_argument("--encoder-cache-size", type=int, default=None)
+    p_oai.add_argument("--kv-cache-memory-bytes", type=int, default=None)
+    p_oai.add_argument("vllm_extra", nargs=argparse.REMAINDER)
+    p_oai.set_defaults(func=cmd_serve_openai)
 
     p_run = sub.add_parser("run", help="Send a live GUI instruction to a running Skylet server")
     p_run.add_argument("instruction", help="Natural language desktop instruction")
@@ -294,6 +583,17 @@ def main(argv: list[str] | None = None) -> int:
     p_demo.set_defaults(func=cmd_demo)
 
     args = ap.parse_args(argv)
+    if getattr(args, "subcmd", "") in ("serve", "serve-openai"):
+        _apply_resource_cli_overrides_to_env(args, os.environ)
+        raw_mc = os.environ.get("SKYLET_MAX_CORES", "").strip().lower()
+        if raw_mc and raw_mc not in ("auto", "full", "max", "all", "0", "none", "unbounded"):
+            try:
+                from skylet.numa_guard import select_core_partition
+
+                part = select_core_partition()
+                os.sched_setaffinity(0, set(part.all_cores))
+            except Exception:
+                pass
     return int(args.func(args))
 
 
