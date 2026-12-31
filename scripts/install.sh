@@ -61,6 +61,19 @@ while [ $# -gt 0 ]; do
 done
 
 export PYTHONDONTWRITEBYTECODE=1
+
+# Self-heal CRLF line endings if the repository was cloned on Windows (`/mnt/*` in WSL2)
+# with `git config core.autocrlf=true` prior to `.gitattributes` enforcement.
+for _lf_target in \
+  "${SKYLET_ROOT}/skylet/protocol/net/build.sh" \
+  "${SKYLET_ROOT}/skylet/protocol/vllm.patch" \
+  "${SKYLET_ROOT}/skylet/protocol/VLLM_BASE" \
+  "${SKYLET_ROOT}/skylet/protocol/overlays.json"; do
+  if [ -f "${_lf_target}" ] && LC_ALL=C grep -q $'\r' "${_lf_target}" 2>/dev/null; then
+    sed -i 's/\r$//' "${_lf_target}" 2>/dev/null || true
+  fi
+done
+
 mkdir -p "${SKYLET_CACHE_DIR}/uv" "${SKYLET_CACHE_DIR}/pip" "${SKYLET_CACHE_DIR}/huggingface/hub" \
          "${SKYLET_CACHE_DIR}/livenet_target/release"
 
@@ -175,7 +188,8 @@ UV_HTTP_TIMEOUT=900 "${UV_BIN}" pip install --python "${SKYLET_PY}" \
 
 SITE_PKG="$("${SKYLET_PY}" -c 'import site; print(site.getsitepackages()[0])')"
 if [ -d "${SITE_PKG}/nvidia/cu13/lib" ] && [ -f "${SITE_PKG}/nvidia/cu13/lib/libcudart.so.13" ]; then
-  ln -sfn libcudart.so.13 "${SITE_PKG}/nvidia/cu13/lib/libcudart.so"
+  ln -sfn libcudart.so.13 "${SITE_PKG}/nvidia/cu13/lib/libcudart.so" 2>/dev/null \
+    || cp -f "${SITE_PKG}/nvidia/cu13/lib/libcudart.so.13" "${SITE_PKG}/nvidia/cu13/lib/libcudart.so"
 fi
 
 # 4. Apply low-latency vLLM runtime patch

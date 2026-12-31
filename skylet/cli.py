@@ -58,9 +58,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
             prof = build_hardware_profile(0)
             report["hardware_profile"] = prof.to_dict()
         else:
-            from skylet.hw_capabilities import discover_cpu_profile
-
-            report["cpu_profile"] = discover_cpu_profile().__dict__
+            report["cpu_profile"] = build_hardware_profile(0).to_dict()["cpu"]
     except Exception as exc:
         report["hardware_probe_error"] = str(exc)
 

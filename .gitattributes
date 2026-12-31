@@ -1,0 +1,29 @@
+# Enforce LF line endings across Linux, Windows, and WSL2 checkouts
+# Prevents CRLF corruption in vllm.patch, bash scripts, and SHA-256 verified overlays.
+* text=auto eol=lf
+*.patch text eol=lf
+*.sh text eol=lf
+*.py text eol=lf
+*.cpp text eol=lf
+*.h text eol=lf
+*.rs text eol=lf
+*.toml text eol=lf
+*.json text eol=lf
+*.jinja text eol=lf
+*.yml text eol=lf
+*.yaml text eol=lf
+*.txt text eol=lf
+*.md text eol=lf
+*.html text eol=lf
+*.svg text eol=lf
+VLLM_BASE text eol=lf
+
+# Binary assets
+*.mp4 binary
+*.gif binary
+*.jpg binary
+*.jpeg binary
+*.png binary
+*.webp binary
+*.so binary
+*.whl binary
