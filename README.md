@@ -109,8 +109,7 @@ Read the full walkthrough in the **[Technical Report &rarr;](https://weihai-98.g
 | Model | Architecture | Min VRAM | Role &amp; CLI |
 | :--- | :--- | :---: | :--- |
 | **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)** | `35B MoE` *(3B Active)* | **`≥ 8 GB`** | Full-duplex GUI &amp; live voice agent &middot; `skylet serve` |
-| **[GUI-Owl-1.5-8B-Instruct](https://huggingface.co/mPLUG/GUI-Owl-1.5-8B-Instruct)** | `8B Dense VLM` | **`≥ 4 GB`** | Fast direct-action GUI agent &middot; `skylet serve-openai` |
-| **[GUI-Owl-1.5-8B-Think](https://huggingface.co/mPLUG/GUI-Owl-1.5-8B-Think)** | `8B Dense VLM` | **`≥ 4 GB`** | Reasoning-enhanced GUI agent &middot; `skylet serve-openai` |
+| **[GUI-Owl-1.5-8B-Instruct](https://huggingface.co/mPLUG/GUI-Owl-1.5-8B-Instruct)** / **[Think](https://huggingface.co/mPLUG/GUI-Owl-1.5-8B-Think)** | `8B Dense VLM` | **`≥ 4 GB`** | Fast direct-action &amp; reasoning GUI agents &middot; `skylet serve-openai` |
 
 ---
 
