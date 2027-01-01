@@ -223,7 +223,11 @@ def select_core_partition(
     local_phys = [c for c in distinct_allowed_phys if (not numa_cpus or c in numa_cpus)]
     remote_phys = [c for c in distinct_allowed_phys if (numa_cpus and c not in numa_cpus)]
 
-    eff_max = min(max_cores, max(len(distinct_allowed_phys), len(allowed)))
+    eff_max = (
+        min(max_cores, len(distinct_allowed_phys))
+        if len(distinct_allowed_phys) >= 2
+        else min(max_cores, len(allowed))
+    )
     if moe_threads is None:
         if eff_max <= 4:
             target_moe = max(1, eff_max - 1)
@@ -263,6 +267,16 @@ def select_core_partition(
                     half = eff_max // 2
                     moe_cores = remote_phys[:half]
                     runtime_cores = local_phys[: (eff_max - half)]
+        elif max(len(local_phys), len(remote_phys)) >= 3 and eff_max <= 12:
+            # Never split <= 12-core spin-barrier AMX workers across two NUMA sockets (UPI kills barrier & DDR5 BW)!
+            if len(local_phys) >= len(remote_phys):
+                n_moe = min(target_moe, len(local_phys))
+                moe_cores = local_phys[:n_moe]
+                runtime_cores = (remote_phys + local_phys[n_moe:])[: max(1, eff_max - n_moe)]
+            else:
+                n_moe = min(target_moe, len(remote_phys))
+                moe_cores = remote_phys[:n_moe]
+                runtime_cores = (local_phys + remote_phys[n_moe:])[: max(1, eff_max - n_moe)]
         else:
             # Large core budget spanning both sockets
             chosen_all = (local_phys + remote_phys)[:eff_max]
@@ -287,15 +301,15 @@ def select_core_partition(
                 ordered_groups = sorted(l3_groups.values(), key=lambda g: (-len(g), g[0]))
                 pool = [c for g in ordered_groups for c in g]
 
-        chosen = pool[:max_cores]
-        # Fallback if Slurm cgroup allocated SMT pairs with fewer physical cores than max_cores
-        if len(chosen) < max_cores:
+        chosen = pool[:eff_max]
+        # Fallback only if fewer than 2 physical cores were detected
+        if len(chosen) < eff_max:
             for c in allowed:
-                if len(chosen) >= max_cores:
+                if len(chosen) >= eff_max:
                     break
                 if c not in chosen:
                     chosen.append(c)
-        chosen = chosen[:max_cores]
+        chosen = chosen[:eff_max]
         actual_moe = min(target_moe, max(1, len(chosen) - 1))
         moe_cores = chosen[:actual_moe]
         runtime_cores = chosen[actual_moe:] or chosen[-1:]

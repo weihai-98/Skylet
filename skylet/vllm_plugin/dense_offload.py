@@ -425,6 +425,9 @@ class PinnedHostViTFeatureCache:
         self.put_split(pv_item, thw, emb_gpu, None)
 
 
+_PACKING_GPU_LOCAL_CPUS: set[int] | None = None
+
+
 class PinnedSlabPacker:
     """Packs multiple tensors into a single contiguous 64B-aligned `uint8` Pinned Host DRAM slab
     for single-call `cudaMemcpyAsync` H2D streaming into a fixed GPU `uint8` slot."""
@@ -441,9 +444,25 @@ class PinnedSlabPacker:
             raw_cpu.append((offset, u8))
             offset = ((offset + nb + 255) // 256) * 256
         self.total_bytes = max(256, offset)
-        self.slab = _alloc_cpu_tensor((self.total_bytes,), dtype=torch.uint8, pin=pin)
-        for off, u8 in raw_cpu:
-            self.slab[off : off + u8.numel()].copy_(u8)
+        prev_aff: set[int] | None = None
+        if _PACKING_GPU_LOCAL_CPUS:
+            try:
+                cur_aff = set(os.sched_getaffinity(0))
+                if cur_aff != _PACKING_GPU_LOCAL_CPUS:
+                    prev_aff = cur_aff
+                    os.sched_setaffinity(0, _PACKING_GPU_LOCAL_CPUS)
+            except Exception:
+                prev_aff = None
+        try:
+            self.slab = _alloc_cpu_tensor((self.total_bytes,), dtype=torch.uint8, pin=pin)
+            for off, u8 in raw_cpu:
+                self.slab[off : off + u8.numel()].copy_(u8)
+        finally:
+            if prev_aff:
+                try:
+                    os.sched_setaffinity(0, prev_aff)
+                except Exception:
+                    pass
 
     def copy_to_gpu_slot(self, gpu_slot_u8: torch.Tensor, non_blocking: bool = True) -> None:
         gpu_slot_u8[: self.total_bytes].copy_(self.slab, non_blocking=non_blocking)
@@ -537,6 +556,8 @@ class DenseOffloadCoordinator:
         default_deepstack_offload: bool = True,
         default_embed_cpu_gather: bool = True,
         zero_dup_low_dram_coop: bool = False,
+        split_vit_merger: bool = False,
+        max_imgs_per_vit_pass: int = 8,
     ) -> None:
         from vllm.scalar_type import scalar_types
 
@@ -574,6 +595,8 @@ class DenseOffloadCoordinator:
         )
         self.coop_large_ratio = coop_large_ratio
         self.prefill_tok_thresh = int(os.environ.get("SKYLET_COOP_PREFILL_THRESH", "32") or "32")
+        self.split_vit_merger = split_vit_merger
+        self.max_imgs_per_vit_pass = max(1, max_imgs_per_vit_pass)
 
         self.uint4b8_type = scalar_types.uint4b8
         self.empty_marlin_zp = torch.empty(0, dtype=torch.int, device=device)
@@ -606,8 +629,10 @@ class DenseOffloadCoordinator:
         self.vit_block_slabs: list[PinnedSlabPacker] = []
         self.vit_block_scales_gpu: list[tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]] = []
         self.vit_merger_slab: PinnedSlabPacker | None = None
+        self.vit_merger_fc_slabs: tuple[PinnedSlabPacker, PinnedSlabPacker, PinnedSlabPacker] | None = None
         self.vit_merger_scales_gpu: tuple[torch.Tensor, torch.Tensor] | None = None
         self.vit_deepstack_slabs: list[PinnedSlabPacker] = []
+        self.vit_deepstack_fc_slabs: list[tuple[PinnedSlabPacker, PinnedSlabPacker, PinnedSlabPacker]] = []
         self.vit_deepstack_scales_gpu: list[tuple[torch.Tensor, torch.Tensor]] = []
 
         # LLM per-layer offload metadata
@@ -750,8 +775,8 @@ class DenseOffloadCoordinator:
     def _select_mlp_gpu_slab(self, layer_idx: int, is_prefill: bool) -> tuple[tuple[str, int, int], PinnedSlabPacker]:
         if self.use_cpu_coop_mlp and self.zero_dup_low_dram_coop:
             return ("mlp_coop", layer_idx, 1), self.mlp_coop_slabs[(layer_idx, 1)]
-        if self.use_cpu_coop_mlp and (not is_prefill or self.prefill_uses_coop_amx):
-            slice_id = 0 if is_prefill else 1  # Prefill -> GPU gets large slice 0 (75%); Decode -> GPU gets small slice 1 (25%)
+        if self.use_cpu_coop_mlp and (not is_prefill or self.prefill_uses_coop_amx or layer_idx not in self.mlp_full_slabs):
+            slice_id = 0 if is_prefill else 1  # Prefill -> GPU gets large slice 0; Decode -> GPU gets small slice 1
             return ("mlp_coop", layer_idx, slice_id), self.mlp_coop_slabs[(layer_idx, slice_id)]
         return ("mlp_full", layer_idx, 0), self.mlp_full_slabs[layer_idx]
 
@@ -820,7 +845,31 @@ class DenseOffloadCoordinator:
         if self.attn_ring is not None and self.offloaded_attn_layers:
             first_a = self.offloaded_attn_layers[0]
             self.attn_ring.prefetch_async(0, ("attn", first_a, 0), self.attn_slabs[first_a])
-        if self.offloaded_mlp_layers:
+            if self.offloaded_mlp_layers:
+                first_l = self.offloaded_mlp_layers[0]
+                if is_prefill and self.compact_mlp_ring and not self.prefill_uses_coop_amx:
+                    self.ring.prefetch_async(0, ("mlp_coop", first_l, 0), self.mlp_coop_slabs[(first_l, 0)])
+                    self.ring.prefetch_async(1, ("mlp_coop", first_l, 1), self.mlp_coop_slabs[(first_l, 1)])
+                else:
+                    tag, slab = self._select_mlp_gpu_slab(first_l, is_prefill)
+                    self.ring.prefetch_async(0, tag, slab)
+        elif self.attn_ring is None and self.offloaded_attn_layers:
+            # Shared 2-slot ring mode (`<= 1.5 GB` 2B): Slot 0 = Self-Attn, Slot 1 = MLP!
+            first_a = self.offloaded_attn_layers[0]
+            first_l = self.offloaded_mlp_layers[0] if self.offloaded_mlp_layers else 999999
+            if first_a <= first_l:
+                self.ring.prefetch_async(0, ("attn", first_a, 0), self.attn_slabs[first_a])
+                if first_a == first_l and not (is_prefill and self.compact_mlp_ring and not self.prefill_uses_coop_amx):
+                    tag, slab = self._select_mlp_gpu_slab(first_l, is_prefill)
+                    self.ring.prefetch_async(1, tag, slab)
+            elif self.offloaded_mlp_layers:
+                if is_prefill and self.compact_mlp_ring and not self.prefill_uses_coop_amx:
+                    self.ring.prefetch_async(0, ("mlp_coop", first_l, 0), self.mlp_coop_slabs[(first_l, 0)])
+                    self.ring.prefetch_async(1, ("mlp_coop", first_l, 1), self.mlp_coop_slabs[(first_l, 1)])
+                else:
+                    tag, slab = self._select_mlp_gpu_slab(first_l, is_prefill)
+                    self.ring.prefetch_async(1, tag, slab)
+        elif self.offloaded_mlp_layers:
             first_l = self.offloaded_mlp_layers[0]
             if is_prefill and self.compact_mlp_ring and not self.prefill_uses_coop_amx:
                 self.ring.prefetch_async(0, ("mlp_coop", first_l, 0), self.mlp_coop_slabs[(first_l, 0)])
@@ -837,13 +886,23 @@ class DenseOffloadCoordinator:
         hidden_states: torch.Tensor,
         attn_seq_idx: int = 0,
     ) -> torch.Tensor:
-        ring_use = self.attn_ring if self.attn_ring is not None else self.ring
+        shared_ring_mode = (self.attn_ring is None)
+        ring_use = self.ring if shared_ring_mode else self.attn_ring
         assert ring_use is not None
         orig_shape = hidden_states.shape
         x_2d = hidden_states.reshape(-1, orig_shape[-1])
-        slot_cur = attn_seq_idx & 1
+        is_prefill = x_2d.shape[0] > self.prefill_tok_thresh
+        slot_cur = 0 if shared_ring_mode else (attn_seq_idx & 1)
         slot_nxt = slot_cur ^ 1
         views = ring_use.acquire_slot_on_main_stream(slot_cur, ("attn", layer_idx, 0), self.attn_slabs[layer_idx])
+        if (
+            shared_ring_mode
+            and self.async_prefetch
+            and (layer_idx < len(self.mlp_resident) and not self.mlp_resident[layer_idx])
+            and not (is_prefill and self.compact_mlp_ring and not self.prefill_uses_coop_amx)
+        ):
+            m_tag, m_slab = self._select_mlp_gpu_slab(layer_idx, is_prefill)
+            ring_use.prefetch_async(1, m_tag, m_slab)
         (qkv_n, qkv_k), (o_n, o_k) = self.attn_shapes[layer_idx]
 
         if len(views) == 4:
@@ -868,8 +927,15 @@ class DenseOffloadCoordinator:
         del attn_out
         ring_use.release_slot_on_main_stream(slot_cur)
         nxt_a = self._next_attn_map.get(layer_idx)
-        if self.async_prefetch and self.attn_ring is not None and nxt_a is not None:
+        if self.async_prefetch and not shared_ring_mode and self.attn_ring is not None and nxt_a is not None:
             self.attn_ring.prefetch_async(slot_nxt, ("attn", nxt_a, 0), self.attn_slabs[nxt_a])
+        elif (
+            self.async_prefetch
+            and shared_ring_mode
+            and nxt_a is not None
+            and (layer_idx >= len(self.mlp_resident) or self.mlp_resident[layer_idx])
+        ):
+            ring_use.prefetch_async(0, ("attn", nxt_a, 0), self.attn_slabs[nxt_a])
         return out_2d.view(*orig_shape)
 
     def forward_offloaded_mlp(self, layer_idx: int, x: torch.Tensor, slot_seq_idx: int) -> torch.Tensor:
@@ -887,8 +953,14 @@ class DenseOffloadCoordinator:
 
         # Compact 2-slice GPU double-buffered Prefill (`0` duplicate full-MLP slabs, `-126 MiB` Ring VRAM!,
         # plus `T_tile=2048` in-slot micro-tiling so `max_num_batched_tokens=6144+` adds `0 MiB` MLP activation spike!)
+        shared_attn = (self.attn_ring is None) and bool(self.offloaded_attn_layers)
         if is_prefill and not do_coop and self.compact_mlp_ring:
             nxt_l = self._next_offload_map.get(layer_idx)
+            nxt_attn_immediate = (
+                (layer_idx + 1)
+                if (shared_attn and (layer_idx + 1 < self.num_layers) and not self.attn_resident[layer_idx + 1])
+                else None
+            )
             v0 = self.ring.acquire_slot_on_main_stream(
                 0, ("mlp_coop", layer_idx, 0), self.mlp_coop_slabs[(layer_idx, 0)]
             )
@@ -910,7 +982,9 @@ class DenseOffloadCoordinator:
                     y_gpu[r0:r1] = self.apply_gpu_linear_view(mid0, [v0[1]], dn0_sc, H, i0, None)
                     del mid0
             self.ring.release_slot_on_main_stream(0)
-            if self.async_prefetch and nxt_l is not None:
+            if self.async_prefetch and nxt_attn_immediate is not None:
+                self.ring.prefetch_async(0, ("attn", nxt_attn_immediate, 0), self.attn_slabs[nxt_attn_immediate])
+            elif self.async_prefetch and nxt_l is not None:
                 self.ring.prefetch_async(0, ("mlp_coop", nxt_l, 0), self.mlp_coop_slabs[(nxt_l, 0)])
 
             v1 = self.ring.acquire_slot_on_main_stream(
@@ -935,12 +1009,12 @@ class DenseOffloadCoordinator:
                     y_gpu[r0:r1].add_(self.apply_gpu_linear_view(mid1, [v1[1]], dn1_sc, H, i1, None))
                     del mid1
             self.ring.release_slot_on_main_stream(1)
-            if self.async_prefetch and nxt_l is not None:
+            if self.async_prefetch and nxt_l is not None and nxt_attn_immediate is None:
                 self.ring.prefetch_async(1, ("mlp_coop", nxt_l, 1), self.mlp_coop_slabs[(nxt_l, 1)])
 
             return y_gpu.view(*orig_shape)
 
-        slot_cur = slot_seq_idx & 1
+        slot_cur = 1 if shared_attn else (slot_seq_idx & 1)
         slot_nxt = slot_cur ^ 1
         main_stream = torch.cuda.current_stream(self.device)
 
@@ -970,27 +1044,51 @@ class DenseOffloadCoordinator:
             del mid
         else:
             _, I_full = self.mlp_full_shapes[layer_idx]
+            tile_t = 512
             if self.quant_mode == "int4":
-                gate_up = self.apply_gpu_linear_view(x_2d, [views[0], views[1]], None, 2 * I_full, H, None)
-                mid = self._cuda_silu_and_mul(gate_up)
-                del gate_up
-                y_gpu = self.apply_gpu_linear_view(mid, [views[2], views[3]], None, H, I_full, None)
-                del mid
+                if T <= tile_t:
+                    gate_up = self.apply_gpu_linear_view(x_2d, [views[0], views[1]], None, 2 * I_full, H, None)
+                    mid = self._cuda_silu_and_mul(gate_up)
+                    del gate_up
+                    y_gpu = self.apply_gpu_linear_view(mid, [views[2], views[3]], None, H, I_full, None)
+                    del mid
+                else:
+                    y_gpu = torch.empty((T, H), dtype=x_2d.dtype, device=self.device)
+                    for r0 in range(0, T, tile_t):
+                        r1 = min(T, r0 + tile_t)
+                        gate_up = self.apply_gpu_linear_view(x_2d[r0:r1], [views[0], views[1]], None, 2 * I_full, H, None)
+                        mid = self._cuda_silu_and_mul(gate_up)
+                        del gate_up
+                        y_gpu[r0:r1] = self.apply_gpu_linear_view(mid, [views[2], views[3]], None, H, I_full, None)
+                        del mid
             else:
                 gu_sc, dn_sc = self.mlp_full_scales_gpu.get(layer_idx, (None, None))
-                gate_up = self.apply_gpu_linear_view(x_2d, [views[0]], gu_sc, 2 * I_full, H, None)
-                mid = self._cuda_silu_and_mul(gate_up)
-                del gate_up
-                y_gpu = self.apply_gpu_linear_view(mid, [views[1]], dn_sc, H, I_full, None)
-                del mid
+                if T <= tile_t:
+                    gate_up = self.apply_gpu_linear_view(x_2d, [views[0]], gu_sc, 2 * I_full, H, None)
+                    mid = self._cuda_silu_and_mul(gate_up)
+                    del gate_up
+                    y_gpu = self.apply_gpu_linear_view(mid, [views[1]], dn_sc, H, I_full, None)
+                    del mid
+                else:
+                    y_gpu = torch.empty((T, H), dtype=x_2d.dtype, device=self.device)
+                    for r0 in range(0, T, tile_t):
+                        r1 = min(T, r0 + tile_t)
+                        gate_up = self.apply_gpu_linear_view(x_2d[r0:r1], [views[0]], gu_sc, 2 * I_full, H, None)
+                        mid = self._cuda_silu_and_mul(gate_up)
+                        del gate_up
+                        y_gpu[r0:r1] = self.apply_gpu_linear_view(mid, [views[1]], dn_sc, H, I_full, None)
+                        del mid
 
         self.ring.release_slot_on_main_stream(slot_cur)
 
-        # 3) Immediately launch `_PREFETCH_H2D_STREAM` DMA for NEXT offloaded layer `l_next` into `slot_nxt`!
+        # 3) Immediately launch `_PREFETCH_H2D_STREAM` DMA for NEXT offloaded op (`Attn(l+1)` in shared ring, else `MLP(l_next)`)!
         nxt_l = self._next_offload_map.get(layer_idx)
-        if self.async_prefetch and nxt_l is not None:
-            nxt_tag, nxt_slab = self._select_mlp_gpu_slab(nxt_l, is_prefill)
-            self.ring.prefetch_async(slot_nxt, nxt_tag, nxt_slab)
+        if self.async_prefetch:
+            if shared_attn and (layer_idx + 1 < self.num_layers) and not self.attn_resident[layer_idx + 1]:
+                self.ring.prefetch_async(0, ("attn", layer_idx + 1, 0), self.attn_slabs[layer_idx + 1])
+            elif not shared_attn and nxt_l is not None:
+                nxt_tag, nxt_slab = self._select_mlp_gpu_slab(nxt_l, is_prefill)
+                self.ring.prefetch_async(slot_nxt, nxt_tag, nxt_slab)
 
         # 4) Execute 9-Core C++20 AMX-BF16 / AVX-512 slice 100% concurrently with GPU `MLP_slice_1(l)` + PCIe `prefetch(l+1)`!
         if do_coop:
@@ -1049,12 +1147,46 @@ class DenseOffloadCoordinator:
         grid_thw: torch.Tensor | list[list[int]],
         encoder_metadata: dict[str, torch.Tensor] | None = None,
     ) -> torch.Tensor:
-        """Execute 27-layer `Qwen3_VisionTransformer` by streaming its 27 blocks & 4 mergers through
-        `DenseStreamingRingBuffer` (`0.0 MiB` permanent linear weight VRAM!), supporting fused
-        `vit_fused_ops.add_layer_norm` + optional H20 SM90/Ada SM89 FP8 Tensor Core ViT GEMMs."""
+        """Execute `Qwen3_VisionTransformer` (`24L` on `2B/4B`, `27L` on `8B/32B`) by streaming its blocks & mergers
+        through `DenseStreamingRingBuffer` (`0.0 MiB` permanent linear weight VRAM!). Under tight VRAM budgets
+        (`<= 1.6 GB` / `2.7 GB`), automatically micro-batches multi-image calls to eliminate 5-image ViT activation spikes."""
+        if getattr(self, "hard_limit_mib", 4096.0) <= 2688.0:
+            torch.cuda.empty_cache()
+        grid_list = grid_thw if isinstance(grid_thw, list) else grid_thw.tolist()
+        if len(grid_list) > self.max_imgs_per_vit_pass:
+            outs: list[torch.Tensor] = []
+            p_off = 0
+            for i0 in range(0, len(grid_list), self.max_imgs_per_vit_pass):
+                sub_g = grid_list[i0 : i0 + self.max_imgs_per_vit_pass]
+                sub_patches = sum(int(t * h * w) for t, h, w in sub_g)
+                sub_x = x[p_off : p_off + sub_patches]
+                p_off += sub_patches
+                if isinstance(grid_thw, torch.Tensor):
+                    sub_gt: torch.Tensor | list[list[int]] = grid_thw[i0 : i0 + self.max_imgs_per_vit_pass]
+                else:
+                    sub_gt = sub_g
+                outs.append(self._forward_streamed_vit_batch(visual, sub_x, sub_gt, encoder_metadata=None))
+            res_cat = torch.cat(outs, dim=0)
+            del outs
+            if getattr(self, "hard_limit_mib", 4096.0) <= 2688.0:
+                torch.cuda.empty_cache()
+            return res_cat
+        res_b = self._forward_streamed_vit_batch(visual, x, grid_thw, encoder_metadata=encoder_metadata)
+        if getattr(self, "hard_limit_mib", 4096.0) <= 2688.0:
+            torch.cuda.empty_cache()
+        return res_b
+
+    def _forward_streamed_vit_batch(
+        self,
+        visual: nn.Module,
+        x: torch.Tensor,
+        grid_thw: torch.Tensor | list[list[int]],
+        encoder_metadata: dict[str, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         from vllm.model_executor.layers import vit_fused_ops
 
         assert self.ring is not None
+        low_vram_vit = getattr(self, "hard_limit_mib", 4096.0) <= 2688.0
         hidden_states = visual.input_norm(x.to(device=self.device, non_blocking=True), visual.dtype)
         hidden_states = visual.patch_embed(hidden_states)
 
@@ -1062,8 +1194,10 @@ class DenseOffloadCoordinator:
             grid_thw_list = grid_thw if isinstance(grid_thw, list) else grid_thw.tolist()
             encoder_metadata = visual.prepare_encoder_metadata(grid_thw_list)
 
-        hidden_states = hidden_states + encoder_metadata["pos_embeds"]
-        hidden_states = hidden_states.unsqueeze(1)  # [L, 1, 1152]
+        pos_emb = encoder_metadata.pop("pos_embeds") if low_vram_vit and "pos_embeds" in encoder_metadata else encoder_metadata["pos_embeds"]
+        hidden_states = hidden_states + pos_emb
+        del pos_emb
+        hidden_states = hidden_states.unsqueeze(1)
 
         if self.async_prefetch and self.vit_block_slabs:
             self.ring.prefetch_async(0, ("vit_blk", 0, 0), self.vit_block_slabs[0])
@@ -1079,7 +1213,8 @@ class DenseOffloadCoordinator:
         num_blocks = len(visual.blocks)
         deepstack_pending_states: list[tuple[int, torch.Tensor]] = []
         use_fused_ln = (
-            (self.exec_mode != "naive_4gb")
+            (not low_vram_vit)
+            and (self.exec_mode != "naive_4gb")
             and vit_fused_ops.ENABLED
             and all(
                 vit_fused_ops.can_fuse_layer_norm(n)
@@ -1121,6 +1256,13 @@ class DenseOffloadCoordinator:
                     if (b_idx in visual.deepstack_visual_indexes) or (b_idx == num_blocks - 1):
                         hidden_states = hidden_states + pending
                         pending = None
+                elif low_vram_vit:
+                    hidden_states = hidden_states + blk.attn(blk.norm1(hidden_states), **attn_kwargs)
+                    n2 = blk.norm2(hidden_states)
+                    for p0 in range(0, hidden_states.shape[0], 1024):
+                        p1 = min(hidden_states.shape[0], p0 + 1024)
+                        hidden_states[p0:p1] = hidden_states[p0:p1] + blk.mlp(n2[p0:p1])
+                    del n2
                 else:
                     hidden_states = blk(hidden_states, **attn_kwargs)
             finally:
@@ -1138,9 +1280,99 @@ class DenseOffloadCoordinator:
 
             if b_idx in visual.deepstack_visual_indexes:
                 ds_idx = visual.deepstack_visual_indexes.index(b_idx)
-                deepstack_pending_states.append((ds_idx, hidden_states.clone()))
+                deepstack_pending_states.append(
+                    (ds_idx, hidden_states.detach().cpu() if low_vram_vit else hidden_states.clone())
+                )
 
-        # Stream the 3 DeepStack mergers + 1 final merger through the ring buffer
+        # Stream the 3 DeepStack mergers + 1 final merger through the ring buffer (2-half `fc1` + `fc2`, `<= 16 MiB`/slot on `2B`!)
+        if self.split_vit_merger and self.vit_merger_fc_slabs is not None:
+            split_jobs: list[
+                tuple[
+                    str,
+                    int,
+                    nn.Module,
+                    tuple[PinnedSlabPacker, PinnedSlabPacker, PinnedSlabPacker],
+                    tuple[torch.Tensor, torch.Tensor] | None,
+                    torch.Tensor,
+                ]
+            ] = []
+            for ds_idx, ds_h in deepstack_pending_states:
+                ds_sc = self.vit_deepstack_scales_gpu[ds_idx] if self.fp8_vit else None
+                split_jobs.append(
+                    ("vit_dsm", ds_idx, visual.deepstack_merger_list[ds_idx], self.vit_deepstack_fc_slabs[ds_idx], ds_sc, ds_h)
+                )
+            mrg_sc = self.vit_merger_scales_gpu if self.fp8_vit else None
+            split_jobs.append(("vit_mrg", 0, visual.merger, self.vit_merger_fc_slabs, mrg_sc, hidden_states))
+
+            if self.async_prefetch and split_jobs:
+                k0, i0, _, (sl1a_0, _, _), _, _ = split_jobs[0]
+                self.ring.prefetch_async(0, (k0, i0, 1), sl1a_0)
+
+            ds_outputs_sp: dict[int, torch.Tensor] = {}
+            main_merged_sp: torch.Tensor | None = None
+            for j_idx, (kind, m_id, m_mod, (slab_fc1a, slab_fc1b, slab_fc2), m_scales, m_in_raw) in enumerate(split_jobs):
+                m_in = m_in_raw.to(device=self.device, non_blocking=True) if not m_in_raw.is_cuda else m_in_raw
+                if m_mod.use_postshuffle_norm:
+                    x_norm = m_mod.norm(m_in.view(-1, m_mod.hidden_size))
+                else:
+                    x_norm = m_mod.norm(m_in).view(-1, m_mod.hidden_size)
+                del m_in
+                b1_full = getattr(m_mod.linear_fc1, "bias", None)
+                v_fc1a = self.ring.acquire_slot_on_main_stream(0, (kind, m_id, 1), slab_fc1a)
+                if self.async_prefetch:
+                    self.ring.prefetch_async(1, (kind, m_id, 2), slab_fc1b)
+                r_mid = int(v_fc1a[0].shape[0])
+                b1_a = b1_full[:r_mid] if b1_full is not None else None
+                if self.fp8_vit and m_scales is not None:
+                    y_a = self.apply_gpu_linear_view(x_norm, v_fc1a, m_scales[0][:r_mid], r_mid, int(x_norm.shape[-1]), b1_a)
+                else:
+                    y_a = F.linear(x_norm, v_fc1a[0], b1_a)
+                self.ring.release_slot_on_main_stream(0)
+                if self.async_prefetch:
+                    self.ring.prefetch_async(0, (kind, m_id, 3), slab_fc2)
+
+                v_fc1b = self.ring.acquire_slot_on_main_stream(1, (kind, m_id, 2), slab_fc1b)
+                r_rem = int(v_fc1b[0].shape[0])
+                b1_b = b1_full[r_mid:] if b1_full is not None else None
+                if self.fp8_vit and m_scales is not None:
+                    y_b = self.apply_gpu_linear_view(x_norm, v_fc1b, m_scales[0][r_mid:], r_rem, int(x_norm.shape[-1]), b1_b)
+                else:
+                    y_b = F.linear(x_norm, v_fc1b[0], b1_b)
+                self.ring.release_slot_on_main_stream(1)
+                if self.async_prefetch and (j_idx + 1 < len(split_jobs)):
+                    kn, in_id, _, (sln_1a, _, _), _, _ = split_jobs[j_idx + 1]
+                    self.ring.prefetch_async(1, (kn, in_id, 1), sln_1a)
+
+                del x_norm
+                x_par = m_mod.act_fn(torch.cat([y_a, y_b], dim=-1))
+                del y_a, y_b
+
+                v_fc2 = self.ring.acquire_slot_on_main_stream(0, (kind, m_id, 3), slab_fc2)
+                if self.fp8_vit and m_scales is not None:
+                    m_mod.linear_fc2.__dict__["_skylet_vit_w_view"] = v_fc2[0]
+                    m_mod.linear_fc2.__dict__["_skylet_vit_w_scale"] = m_scales[1]
+                else:
+                    m_mod.linear_fc2.__dict__["weight"] = v_fc2[0]
+                try:
+                    mout, _ = m_mod.linear_fc2(x_par)
+                finally:
+                    m_mod.linear_fc2.__dict__.pop("_skylet_vit_w_view", None)
+                    m_mod.linear_fc2.__dict__.pop("_skylet_vit_w_scale", None)
+                    m_mod.linear_fc2.__dict__.pop("weight", None)
+                self.ring.release_slot_on_main_stream(0)
+                if self.async_prefetch and (j_idx + 1 < len(split_jobs)):
+                    kn, in_id, _, (sln_1a, _, _), _, _ = split_jobs[j_idx + 1]
+                    self.ring.prefetch_async(0, (kn, in_id, 1), sln_1a)
+                del x_par
+                if kind == "vit_mrg":
+                    main_merged_sp = mout
+                else:
+                    ds_outputs_sp[m_id] = mout
+
+            assert main_merged_sp is not None
+            ordered_ds_sp = [ds_outputs_sp[i] for i in range(len(visual.deepstack_visual_indexes))]
+            return torch.cat([main_merged_sp] + ordered_ds_sp, dim=1)
+
         merger_jobs: list[
             tuple[str, int, nn.Module, PinnedSlabPacker, tuple[torch.Tensor, torch.Tensor] | None, torch.Tensor]
         ] = []
@@ -1182,7 +1414,9 @@ class DenseOffloadCoordinator:
                 m_mod.linear_fc1.__dict__["weight"] = m_fc1
                 m_mod.linear_fc2.__dict__["weight"] = m_fc2
             try:
-                mout = m_mod(m_in)
+                m_in_gpu = m_in.to(device=self.device, non_blocking=True) if not m_in.is_cuda else m_in
+                mout = m_mod(m_in_gpu)
+                del m_in_gpu
             finally:
                 if self.fp8_vit:
                     for sub_m in (m_mod.linear_fc1, m_mod.linear_fc2):
@@ -1242,8 +1476,25 @@ class _SkyletOffloadedLMHeadMethod:
 
 
 def _consume_fp8_or_quantize(mod: nn.Module, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
-    """Consume pre-quantized `(qweight_fp8_cpu, scale_f32_cpu)` if quantized during low-DRAM safetensors streaming,
+    """Consume pre-quantized `(qweight_fp8_cpu, scale_f32_cpu)` if quantized during streaming safetensors load,
     otherwise quantize `mod.weight` on GPU in small chunks and drop `mod.weight`."""
+    preq_sp = mod.__dict__.pop("_skylet_prequant_fp8_split", None)
+    if preq_sp is not None:
+        q0, s0, q1, s1 = preq_sp
+        if "weight" in mod._parameters:
+            del mod._parameters["weight"]
+        mod._skylet_cpu_staged_bf16 = False
+        w_rec = torch.cat(
+            [
+                (q0.to(torch.float32) * s0).to(torch.bfloat16),
+                (q1.to(torch.float32) * s1).to(torch.bfloat16),
+            ],
+            dim=1,
+        )
+        del q0, s0, q1, s1
+        qw, sc = quantize_bf16_to_fp8_per_channel(w_rec, device)
+        del w_rec
+        return qw, sc
     preq = mod.__dict__.pop("_skylet_prequant_fp8", None)
     if preq is not None:
         if "weight" in mod._parameters:
@@ -1257,6 +1508,19 @@ def _consume_fp8_or_quantize(mod: nn.Module, device: torch.device) -> tuple[torc
 
 
 def _drop_param(mod: nn.Module, name: str = "weight") -> torch.Tensor:
+    preq_sp = mod.__dict__.pop("_skylet_prequant_fp8_split", None)
+    if preq_sp is not None:
+        q0, s0, q1, s1 = preq_sp
+        if name in mod._parameters:
+            del mod._parameters[name]
+        mod._skylet_cpu_staged_bf16 = False
+        return torch.cat(
+            [
+                (q0.to(torch.float32) * s0).to(torch.bfloat16),
+                (q1.to(torch.float32) * s1).to(torch.bfloat16),
+            ],
+            dim=1,
+        )
     preq = mod.__dict__.pop("_skylet_prequant_fp8", None)
     if preq is not None:
         qw, sc = preq
@@ -1323,6 +1587,8 @@ def _finalize_qwen3_vl_dense_offload(model: nn.Module, logger: Any) -> None:
     # Keep `compact_mlp_ring=True` by default even on `low_dram` (only ~864 MiB extra for 21.8% AVX2 slice,
     # while accelerating 2-image Prefill TTFT 32.7x from 30.0s -> 0.92s on GPU Tensor Cores!); allow opt-in `SKYLET_LOW_DRAM_ZERO_DUP=1`
     zero_dup_flag = is_low_dram_tier and (os.environ.get("SKYLET_LOW_DRAM_ZERO_DUP", "0") == "1")
+    hard_limit_init = resolve_configured_vram_limit_mib(device_index=device.index)
+    vit_pass_batch = 1 if hard_limit_init <= 2688.0 else 8
     coord = DenseOffloadCoordinator(
         device=device,
         quant_mode=quant_mode,
@@ -1335,7 +1601,10 @@ def _finalize_qwen3_vl_dense_offload(model: nn.Module, logger: Any) -> None:
         default_deepstack_offload=(dplan.deepstack_offload_mode == "pinned_host_stream"),
         default_embed_cpu_gather=(dplan.embed_offload_mode != "gpu_resident"),
         zero_dup_low_dram_coop=zero_dup_flag,
+        split_vit_merger=bool(dplan.split_vit_merger),
+        max_imgs_per_vit_pass=vit_pass_batch,
     )
+    coord.hard_limit_mib = float(hard_limit_init)
     _COORDINATOR = coord
 
     def _convert_resident_fp8_or_w8a16(lin_layer: nn.Module, tag_name: str) -> None:
@@ -1344,22 +1613,22 @@ def _finalize_qwen3_vl_dense_offload(model: nn.Module, logger: Any) -> None:
             preq = lin_layer.__dict__.pop("_skylet_prequant_fp8", None)
             if preq_sp is not None:
                 q0, s0, q1, s1 = preq_sp
-                w_rec = torch.cat(
+                w_rec_cpu = torch.cat(
                     [
-                        (q0.to(device=device, dtype=torch.float32) * s0.to(device=device)).to(torch.bfloat16),
-                        (q1.to(device=device, dtype=torch.float32) * s1.to(device=device)).to(torch.bfloat16),
+                        (q0.to(torch.float32) * s0).to(torch.bfloat16),
+                        (q1.to(torch.float32) * s1).to(torch.bfloat16),
                     ],
                     dim=1,
                 )
-                lin_layer.register_parameter("weight", Parameter(w_rec, requires_grad=False))
+                lin_layer.register_parameter("weight", Parameter(w_rec_cpu.to(device), requires_grad=False))
                 lin_layer._skylet_cpu_staged_bf16 = False
-                del q0, s0, q1, s1, w_rec
+                del q0, s0, q1, s1, w_rec_cpu
             elif preq is not None:
                 qw_c, sc_c = preq
-                w_rec = (qw_c.to(device=device, dtype=torch.float32) * sc_c.to(device=device)).to(torch.bfloat16)
-                lin_layer.register_parameter("weight", Parameter(w_rec, requires_grad=False))
+                w_rec_cpu = (qw_c.to(torch.float32) * sc_c).to(torch.bfloat16)
+                lin_layer.register_parameter("weight", Parameter(w_rec_cpu.to(device), requires_grad=False))
                 lin_layer._skylet_cpu_staged_bf16 = False
-                del qw_c, sc_c, w_rec
+                del qw_c, sc_c, w_rec_cpu
             _convert_linear_to_fp8_inplace(lin_layer, tag=tag_name)
         else:
             _convert_linear_to_w8a16_fp8_inplace(lin_layer, device=device, tag=tag_name)
@@ -1369,7 +1638,27 @@ def _finalize_qwen3_vl_dense_offload(model: nn.Module, logger: Any) -> None:
         if hasattr(model, attr_drop):
             delattr(model, attr_drop)
 
+    global _PACKING_GPU_LOCAL_CPUS
     part = select_core_partition()
+    try:
+        from skylet.numa_guard import _parse_cpu_list, detect_gpu_numa_node
+
+        g_node = detect_gpu_numa_node(device.index if device.index is not None else 0)
+        g_cpulist = Path(f"/sys/devices/system/node/node{g_node}/cpulist")
+        if g_cpulist.is_file():
+            g_set = set(_parse_cpu_list(g_cpulist.read_text())) & set(part.all_cores)
+            _PACKING_GPU_LOCAL_CPUS = g_set if g_set else None
+        else:
+            _PACKING_GPU_LOCAL_CPUS = None
+    except Exception:
+        _PACKING_GPU_LOCAL_CPUS = None
+    orig_thread_aff: set[int] | None = None
+    if part.amx_cores:
+        try:
+            orig_thread_aff = set(os.sched_getaffinity(0))
+            os.sched_setaffinity(0, set(part.amx_cores))
+        except Exception:
+            orig_thread_aff = None
     pinned_dram_bytes = 0
     max_slab_bytes = 0
 
@@ -1382,14 +1671,36 @@ def _finalize_qwen3_vl_dense_offload(model: nn.Module, logger: Any) -> None:
     layers = list(model.language_model.model.layers)
     num_layers = len(layers)
     coord.num_layers = num_layers
-    H = int(model.config.text_config.hidden_size)
-    I = int(model.config.text_config.intermediate_size)
-    vocab_size = int(model.config.text_config.vocab_size)
+    tcfg = model.config.text_config
+    vcfg_hf = model.config.vision_config
+    H = int(tcfg.hidden_size)
+    I = int(tcfg.intermediate_size)
+    vocab_size = int(tcfg.vocab_size)
+    q_heads = int(tcfg.num_attention_heads)
+    kv_heads = int(getattr(tcfg, "num_key_value_heads", q_heads))
+    head_dim = int(getattr(tcfg, "head_dim", H // max(1, q_heads)))
+    q_dim = q_heads * head_dim
+    kv_dim = kv_heads * head_dim
+    attn_elems = (q_dim + 2 * kv_dim) * H + H * q_dim
+    mlp_elems = 3.0 * H * I
     coord.hidden_size = H
     coord.vocab_size = vocab_size
 
+    vis_mrg_h = int(vcfg_hf.hidden_size) * (int(getattr(vcfg_hf, "spatial_merge_size", 2)) ** 2)
+    vis_out_h = int(getattr(vcfg_hf, "out_hidden_size", H))
+    vit_elem_bytes = 1.0 if coord.fp8_vit else 2.0
+    if coord.split_vit_merger:
+        min_vit_merger_mib = (max((vis_mrg_h // 2) * vis_mrg_h, vis_out_h * vis_mrg_h) * vit_elem_bytes) / (1024.0 * 1024.0) + 1.0
+    else:
+        min_vit_merger_mib = ((vis_mrg_h * vis_mrg_h + vis_out_h * vis_mrg_h) * vit_elem_bytes) / (1024.0 * 1024.0) + 1.5
+
     int4_quant_attn = (quant_mode == "int4") and (os.environ.get("SKYLET_INT4_QUANT_ATTN", "0") == "1")
-    attn_layer_mib = 20.63 if int4_quant_attn else (80.00 if quant_mode == "bf16" else 40.00)
+    if int4_quant_attn:
+        attn_layer_mib = (attn_elems * 0.52) / (1024.0 * 1024.0)
+    elif quant_mode == "bf16":
+        attn_layer_mib = (attn_elems * 2.0) / (1024.0 * 1024.0)
+    else:
+        attn_layer_mib = (attn_elems * 1.0) / (1024.0 * 1024.0)
 
     if exec_mode == "role_swap_coop" and quant_mode == "fp8":
         i_large = max(128, min(I - 128, int(round((I * coop_ratio) / 128.0)) * 128))
@@ -1400,24 +1711,25 @@ def _finalize_qwen3_vl_dense_offload(model: nn.Module, logger: Any) -> None:
             max_mlp_slot_ch = max(i_large, i_small)
         else:
             max_mlp_slot_ch = I
-        min_vit_merger_mib = 39.0 if coord.fp8_vit else 78.0
         est_slot_mib = max(min_vit_merger_mib, (3.0 * H * max_mlp_slot_ch * 1.0) / (1024.0 * 1024.0) + 1.5)
-        mlp_res_mib = (3.0 * H * I * 1.0) / (1024.0 * 1024.0)
+        mlp_res_mib = (mlp_elems * 1.0) / (1024.0 * 1024.0)
         lm_head_res_mib = (vocab_size * H * 1.0) / (1024.0 * 1024.0) + 2.0
     elif quant_mode == "int4":
         i_large, i_small = I, 0
-        est_slot_mib = max(78.0, (3.0 * H * I * 0.55) / (1024.0 * 1024.0) + 2.0)
-        mlp_res_mib = 74.25
+        est_slot_mib = max(min_vit_merger_mib, (mlp_elems * 0.55) / (1024.0 * 1024.0) + 2.0)
+        mlp_res_mib = (mlp_elems * 0.52) / (1024.0 * 1024.0)
         lm_head_res_mib = (vocab_size * H * 0.55) / (1024.0 * 1024.0) + 2.0
     elif quant_mode == "bf16":
         i_large, i_small = I, 0
-        est_slot_mib = (3.0 * H * I * 2.0) / (1024.0 * 1024.0) + 2.0
-        mlp_res_mib = 288.00
+        est_slot_mib = max(min_vit_merger_mib, (mlp_elems * 2.0) / (1024.0 * 1024.0) + 2.0)
+        mlp_res_mib = (mlp_elems * 2.0) / (1024.0 * 1024.0)
         lm_head_res_mib = (vocab_size * H * 2.0) / (1024.0 * 1024.0) + 2.0
     else:
         i_large, i_small = I, 0
-        est_slot_mib = max(102.0, (3.0 * H * I * 1.0) / (1024.0 * 1024.0) + 2.0)
-        mlp_res_mib = 144.00
+        est_lm_chunks = 14 if hard_limit_init <= 1600.0 else (10 if hard_limit_init <= 2688.0 else 6)
+        lm_chunk_mib = ((vocab_size // est_lm_chunks + 256) * H * 1.0) / (1024.0 * 1024.0) + 1.5
+        est_slot_mib = max(min_vit_merger_mib, lm_chunk_mib, (mlp_elems * 1.0) / (1024.0 * 1024.0) + 1.5)
+        mlp_res_mib = (mlp_elems * 1.0) / (1024.0 * 1024.0)
         lm_head_res_mib = (vocab_size * H * 1.0) / (1024.0 * 1024.0) + 2.0
 
     gc.collect()
@@ -1431,24 +1743,34 @@ def _finalize_qwen3_vl_dense_offload(model: nn.Module, logger: Any) -> None:
     kv_mib = kv_bytes / (1024.0 * 1024.0)
     torch_alloc_now_mib = torch.cuda.memory_allocated(device) / (1024.0 * 1024.0)
     cc_major, cc_minor = torch.cuda.get_device_capability(device)
-    if (cc_major, cc_minor) >= (9, 0) and coord.supports_native_fp8_gemm:
-        default_reserve_mib = "680.0"
+    is_hopper_fp8 = (cc_major, cc_minor) >= (9, 0) and coord.supports_native_fp8_gemm
+    if hard_limit_mib <= 1600.0:
+        default_reserve_mib = 135.0 if is_hopper_fp8 else 245.0
+    elif hard_limit_mib <= 2688.0:
+        default_reserve_mib = 290.0 if is_hopper_fp8 else 475.0
+    elif hard_limit_mib <= 4800.0:
+        default_reserve_mib = 680.0 if is_hopper_fp8 else 860.0
     else:
-        default_reserve_mib = "860.0"
+        default_reserve_mib = (820.0 if num_layers >= 48 else 680.0) if is_hopper_fp8 else (980.0 if num_layers >= 48 else 860.0)
+    if not coord.enable_deepstack_offload:
+        # `naive_4gb` retains GPU `deepstack_input_embeds` + 4x wider unsplit `encoder_cache` embeddings on GPU
+        default_reserve_mib += 45.0 if hard_limit_mib <= 1600.0 else (90.0 if hard_limit_mib <= 2688.0 else (150.0 if num_layers < 48 else 320.0))
     env_res_str = os.environ.get("SKYLET_DENSE_RUNTIME_RESERVE_MIB", "").strip()
     if not env_res_str or env_res_str.lower() == "auto":
         pytorch_reserve_mib = float(default_reserve_mib)
     else:
         pytorch_reserve_mib = float(env_res_str)
+    use_shared_attn_ring = bool(dplan.shared_attn_ring)
+    min_ring_only_mib = 2.0 * est_slot_mib + (0.0 if use_shared_attn_ring else 2.0 * attn_layer_mib)
     if _PYTORCH_PROCESS_CAP_MIB is not None and _PYTORCH_PROCESS_CAP_MIB > 0:
         avail_for_weights_and_ring_mib = max(
-            2.0 * est_slot_mib + 2.0 * attn_layer_mib + 80.0,
+            min_ring_only_mib,
             _PYTORCH_PROCESS_CAP_MIB - torch_alloc_now_mib - kv_mib - pytorch_reserve_mib,
         )
     else:
         avail_for_weights_and_ring_mib = max(
-            2.0 * est_slot_mib + 2.0 * attn_layer_mib + 80.0,
-            hard_limit_mib - used_nvml_now_mib - kv_mib - (pytorch_reserve_mib + 200.0),
+            min_ring_only_mib,
+            hard_limit_mib - used_nvml_now_mib - kv_mib - (pytorch_reserve_mib + 160.0),
         )
     avail_for_resident_mib = max(0.0, avail_for_weights_and_ring_mib - 2.0 * est_slot_mib)
 
@@ -1457,13 +1779,13 @@ def _finalize_qwen3_vl_dense_offload(model: nn.Module, logger: Any) -> None:
         k_res_attn = max(0, min(num_layers, int(env_res_attn)))
     else:
         k_cand = max(0, min(num_layers, int(avail_for_resident_mib // attn_layer_mib)))
-        if k_cand < num_layers:
+        if k_cand < num_layers and not use_shared_attn_ring:
             avail_with_attn_ring = max(0.0, avail_for_resident_mib - 2.0 * attn_layer_mib)
             k_res_attn = max(0, min(num_layers, int(avail_with_attn_ring // attn_layer_mib)))
         else:
             k_res_attn = k_cand
 
-    attn_ring_est_mib = (2.0 * attn_layer_mib) if (k_res_attn < num_layers) else 0.0
+    attn_ring_est_mib = (0.0 if use_shared_attn_ring else (2.0 * attn_layer_mib)) if (k_res_attn < num_layers) else 0.0
     rem_after_attn_mib = max(0.0, avail_for_resident_mib - attn_ring_est_mib - k_res_attn * attn_layer_mib)
     env_res_mlp = os.environ.get("SKYLET_RESIDENT_MLP_LAYERS", "auto").strip().lower()
     if env_res_mlp != "auto":
@@ -1554,16 +1876,36 @@ def _finalize_qwen3_vl_dense_offload(model: nn.Module, logger: Any) -> None:
             if coord.fp8_vit and vit_fp8_method is not None:
                 qm1, sm1 = quantize_bf16_to_fp8_per_channel(m1, device)
                 qm2, sm2 = quantize_bf16_to_fp8_per_channel(m2, device)
-                slab = PinnedSlabPacker([qm1, qm2], pin=pin_slabs)
                 coord.vit_deepstack_scales_gpu.append((sm1.to(device), sm2.to(device)))
                 ds_m.linear_fc1.quant_method = vit_fp8_method
                 ds_m.linear_fc2.quant_method = vit_fp8_method
+                if coord.split_vit_merger:
+                    rm = qm1.shape[0] // 2
+                    sl1a = PinnedSlabPacker([qm1[:rm].contiguous()], pin=pin_slabs)
+                    sl1b = PinnedSlabPacker([qm1[rm:].contiguous()], pin=pin_slabs)
+                    sl2 = PinnedSlabPacker([qm2], pin=pin_slabs)
+                    coord.vit_deepstack_fc_slabs.append((sl1a, sl1b, sl2))
+                    pinned_dram_bytes += sl1a.total_bytes + sl1b.total_bytes + sl2.total_bytes
+                    max_slab_bytes = max(max_slab_bytes, sl1a.total_bytes, sl1b.total_bytes, sl2.total_bytes)
+                else:
+                    slab = PinnedSlabPacker([qm1, qm2], pin=pin_slabs)
+                    coord.vit_deepstack_slabs.append(slab)
+                    pinned_dram_bytes += slab.total_bytes
+                    max_slab_bytes = max(max_slab_bytes, slab.total_bytes)
                 del qm1, sm1, qm2, sm2
+            elif coord.split_vit_merger:
+                rm = m1.shape[0] // 2
+                sl1a = PinnedSlabPacker([m1[:rm].contiguous()], pin=pin_slabs)
+                sl1b = PinnedSlabPacker([m1[rm:].contiguous()], pin=pin_slabs)
+                sl2 = PinnedSlabPacker([m2], pin=pin_slabs)
+                coord.vit_deepstack_fc_slabs.append((sl1a, sl1b, sl2))
+                pinned_dram_bytes += sl1a.total_bytes + sl1b.total_bytes + sl2.total_bytes
+                max_slab_bytes = max(max_slab_bytes, sl1a.total_bytes, sl1b.total_bytes, sl2.total_bytes)
             else:
                 slab = PinnedSlabPacker([m1, m2], pin=pin_slabs)
-            coord.vit_deepstack_slabs.append(slab)
-            pinned_dram_bytes += slab.total_bytes
-            max_slab_bytes = max(max_slab_bytes, slab.total_bytes)
+                coord.vit_deepstack_slabs.append(slab)
+                pinned_dram_bytes += slab.total_bytes
+                max_slab_bytes = max(max_slab_bytes, slab.total_bytes)
             del m1, m2
 
         m_fc1 = _drop_param(visual.merger.linear_fc1)
@@ -1571,15 +1913,34 @@ def _finalize_qwen3_vl_dense_offload(model: nn.Module, logger: Any) -> None:
         if coord.fp8_vit and vit_fp8_method is not None:
             qmf1, smf1 = quantize_bf16_to_fp8_per_channel(m_fc1, device)
             qmf2, smf2 = quantize_bf16_to_fp8_per_channel(m_fc2, device)
-            coord.vit_merger_slab = PinnedSlabPacker([qmf1, qmf2], pin=pin_slabs)
             coord.vit_merger_scales_gpu = (smf1.to(device), smf2.to(device))
             visual.merger.linear_fc1.quant_method = vit_fp8_method
             visual.merger.linear_fc2.quant_method = vit_fp8_method
+            if coord.split_vit_merger:
+                rm = qmf1.shape[0] // 2
+                sl1a = PinnedSlabPacker([qmf1[:rm].contiguous()], pin=pin_slabs)
+                sl1b = PinnedSlabPacker([qmf1[rm:].contiguous()], pin=pin_slabs)
+                sl2 = PinnedSlabPacker([qmf2], pin=pin_slabs)
+                coord.vit_merger_fc_slabs = (sl1a, sl1b, sl2)
+                pinned_dram_bytes += sl1a.total_bytes + sl1b.total_bytes + sl2.total_bytes
+                max_slab_bytes = max(max_slab_bytes, sl1a.total_bytes, sl1b.total_bytes, sl2.total_bytes)
+            else:
+                coord.vit_merger_slab = PinnedSlabPacker([qmf1, qmf2], pin=pin_slabs)
+                pinned_dram_bytes += coord.vit_merger_slab.total_bytes
+                max_slab_bytes = max(max_slab_bytes, coord.vit_merger_slab.total_bytes)
             del qmf1, smf1, qmf2, smf2
+        elif coord.split_vit_merger:
+            rm = m_fc1.shape[0] // 2
+            sl1a = PinnedSlabPacker([m_fc1[:rm].contiguous()], pin=pin_slabs)
+            sl1b = PinnedSlabPacker([m_fc1[rm:].contiguous()], pin=pin_slabs)
+            sl2 = PinnedSlabPacker([m_fc2], pin=pin_slabs)
+            coord.vit_merger_fc_slabs = (sl1a, sl1b, sl2)
+            pinned_dram_bytes += sl1a.total_bytes + sl1b.total_bytes + sl2.total_bytes
+            max_slab_bytes = max(max_slab_bytes, sl1a.total_bytes, sl1b.total_bytes, sl2.total_bytes)
         else:
             coord.vit_merger_slab = PinnedSlabPacker([m_fc1, m_fc2], pin=pin_slabs)
-        pinned_dram_bytes += coord.vit_merger_slab.total_bytes
-        max_slab_bytes = max(max_slab_bytes, coord.vit_merger_slab.total_bytes)
+            pinned_dram_bytes += coord.vit_merger_slab.total_bytes
+            max_slab_bytes = max(max_slab_bytes, coord.vit_merger_slab.total_bytes)
         del m_fc1, m_fc2
 
     # 3) Initialize 5-ISA C++20 `SkyletDenseEngine` when offloaded cooperative MLPs or CPU `lm_head` are active!
@@ -1617,11 +1978,46 @@ def _finalize_qwen3_vl_dense_offload(model: nn.Module, logger: Any) -> None:
             coord.use_cpu_lm_head,
         )
 
-    # 4) Process 36 Transformer Layers (`Self-Attention` + `MLP`) one-by-one (`< 64 MiB` peak temp GPU VRAM!)
+    # 4) Process Transformer Layers (`Self-Attention` + `MLP`) one-by-one with a LIVE VRAM headroom guard
+    # so `Ring + KV Cache + Runtime Activations` NEVER hit PyTorch `process_cap` or NVML `hard_limit_mib`!
+    if hard_limit_mib <= 1600.0:
+        live_rt_cushion_mib = 112.0 if is_hopper_fp8 else 215.0
+    elif hard_limit_mib <= 2688.0:
+        live_rt_cushion_mib = 285.0 if is_hopper_fp8 else 470.0
+    elif hard_limit_mib <= 4800.0:
+        live_rt_cushion_mib = 540.0
+    else:
+        live_rt_cushion_mib = 720.0 if num_layers >= 48 else 580.0
+    if not coord.enable_deepstack_offload:
+        live_rt_cushion_mib += (
+            25.0
+            if hard_limit_mib <= 1600.0
+            else (80.0 if hard_limit_mib <= 2688.0 else (140.0 if num_layers < 48 else 280.0))
+        )
+
+    def _has_live_vram_for_layer(cost_mib: float, will_still_need_attn_ring: bool) -> bool:
+        ring_after_mib = (0.0 if keep_vit_gpu and k_res_mlp == num_layers else 2.0 * est_slot_mib) + (
+            (0.0 if use_shared_attn_ring else 2.0 * attn_layer_mib) if will_still_need_attn_ring else 0.0
+        )
+        mandatory_after_mib = kv_mib + ring_after_mib + live_rt_cushion_mib
+        alloc_mib = torch.cuda.memory_allocated(device) / (1024.0 * 1024.0)
+        if _PYTORCH_PROCESS_CAP_MIB is not None and _PYTORCH_PROCESS_CAP_MIB > 0:
+            if alloc_mib + cost_mib * 1.06 + mandatory_after_mib > _PYTORCH_PROCESS_CAP_MIB:
+                return False
+        resv_mib = torch.cuda.memory_reserved(device) / (1024.0 * 1024.0)
+        nvml_cur_mib, _ = get_nvml_used_and_total_mib(device.index)
+        committed_nvml_mib = nvml_cur_mib - max(0.0, resv_mib - alloc_mib)
+        if committed_nvml_mib + cost_mib * 1.06 + mandatory_after_mib > (hard_limit_mib - 48.0):
+            return False
+        return True
+
     max_attn_slab_bytes = 0
     for l_idx, layer in enumerate(layers):
         # --- 4a) Self-Attention (`qkv_proj`, `o_proj`) ---
-        keep_attn_gpu = l_idx < k_res_attn
+        need_attn_ring_after = (k_res_attn < num_layers) or (l_idx < num_layers - 1)
+        keep_attn_gpu = (l_idx < k_res_attn) and (
+            (env_res_attn != "auto") or _has_live_vram_for_layer(attn_layer_mib, need_attn_ring_after)
+        )
         coord.attn_resident.append(keep_attn_gpu)
         s_attn = layer.self_attn
         if keep_attn_gpu:
@@ -1664,7 +2060,9 @@ def _finalize_qwen3_vl_dense_offload(model: nn.Module, logger: Any) -> None:
             max_attn_slab_bytes = max(max_attn_slab_bytes, slab.total_bytes)
 
         # --- 4b) SwiGLU MLP (`gate_up_proj`, `down_proj`) ---
-        keep_mlp_gpu = l_idx < k_res_mlp
+        keep_mlp_gpu = (l_idx < k_res_mlp) and (
+            (env_res_mlp != "auto") or _has_live_vram_for_layer(mlp_res_mib, len(coord.offloaded_attn_layers) > 0)
+        )
         coord.mlp_resident.append(keep_mlp_gpu)
         mlp = layer.mlp
         if keep_mlp_gpu:
@@ -1817,9 +2215,21 @@ def _finalize_qwen3_vl_dense_offload(model: nn.Module, logger: Any) -> None:
             coord.offloaded_attn_layers[idx + 1] if (idx + 1 < len(coord.offloaded_attn_layers)) else None
         )
 
-    # 5) Process `lm_head` (`[151936, 4096]`): GPU-resident on large VRAM budgets, else CPU 5-ISA or Ring streamed!
+    # 5) Process `lm_head` (`[vocab_size, H]`): safely decouple tied `embed_tokens` (`2B` & `4B` have `tie_word_embeddings=True`)!
+    embed_mod_ref = model.language_model.model.embed_tokens
     lm_head = model.language_model.lm_head
+    is_tied_lm_head = bool(getattr(tcfg, "tie_word_embeddings", False)) or (
+        getattr(lm_head, "weight", None) is not None
+        and getattr(embed_mod_ref, "weight", None) is not None
+        and int(lm_head.weight.untyped_storage().data_ptr()) == int(embed_mod_ref.weight.untyped_storage().data_ptr())
+    )
     if keep_lm_head_gpu:
+        if is_tied_lm_head:
+            tie_src = getattr(embed_mod_ref, "_skylet_pinned_embed_owner", None)
+            if tie_src is None:
+                tie_src = embed_mod_ref.weight.detach().cpu()
+            lm_head.register_parameter("weight", Parameter(tie_src.clone().to(device), requires_grad=False))
+            lm_head._skylet_cpu_staged_bf16 = False
         if quant_mode == "int4":
             convert_linear_to_w4a16_marlin_inplace(lm_head, group_size=128, tag="lm_head")
         elif quant_mode == "fp8":
@@ -1829,7 +2239,16 @@ def _finalize_qwen3_vl_dense_offload(model: nn.Module, logger: Any) -> None:
             lm_head._skylet_cpu_staged_bf16 = False
     else:
         w_lm_preq = lm_head.__dict__.pop("_skylet_prequant_fp8", None)
-        if w_lm_preq is not None:
+        if is_tied_lm_head and w_lm_preq is None:
+            # Read BF16 weights directly from `embed_tokens`'s CPU owner WITHOUT touching `embed_tokens.weight`!
+            if "weight" in lm_head._parameters:
+                del lm_head._parameters["weight"]
+            lm_head._skylet_cpu_staged_bf16 = False
+            tie_owner = getattr(embed_mod_ref, "_skylet_pinned_embed_owner", None)
+            w_lm = tie_owner if tie_owner is not None else embed_mod_ref.weight.detach().cpu()
+            n_lm, k_lm = int(w_lm.shape[0]), int(w_lm.shape[1])
+            q_lm_pre, s_lm_pre = None, None
+        elif w_lm_preq is not None:
             if "weight" in lm_head._parameters:
                 del lm_head._parameters["weight"]
             lm_head._skylet_cpu_staged_bf16 = False
@@ -1854,7 +2273,7 @@ def _finalize_qwen3_vl_dense_offload(model: nn.Module, logger: Any) -> None:
                 w_lm = (q_lm_pre.to(torch.float32) * s_lm_pre).to(torch.bfloat16)
                 del q_lm_pre, s_lm_pre
             assert w_lm is not None
-            num_lm_chunks = 6
+            num_lm_chunks = 14 if hard_limit_mib <= 1600.0 else (10 if hard_limit_mib <= 2688.0 else 6)
             chunk_rows = ((n_lm // num_lm_chunks + 255) // 256) * 256
             for r0 in range(0, n_lm, chunk_rows):
                 r1 = min(n_lm, r0 + chunk_rows)
@@ -1882,7 +2301,14 @@ def _finalize_qwen3_vl_dense_offload(model: nn.Module, logger: Any) -> None:
     for m in model.modules():
         if getattr(m, "_skylet_cpu_staged_bf16", False):
             wm = getattr(m, "weight", None)
-            if wm is not None and not wm.is_cuda:
+            if wm is not None and wm.numel() > 0 and not wm.is_cuda:
+                if wm.nbytes >= 4 * 1024 * 1024:
+                    logger.warning(
+                        "[Skylet Dense] Moving unexpected CPU-staged weight %s %s (%.1f MiB) to GPU",
+                        type(m).__name__,
+                        tuple(wm.shape),
+                        wm.nbytes / (1024.0 * 1024.0),
+                    )
                 wm.data = wm.data.to(device)
             m._skylet_cpu_staged_bf16 = False
 
@@ -1893,7 +2319,7 @@ def _finalize_qwen3_vl_dense_offload(model: nn.Module, logger: Any) -> None:
             device=device,
             async_prefetch=coord.async_prefetch,
         )
-    if max_attn_slab_bytes > 0 and coord.offloaded_attn_layers:
+    if max_attn_slab_bytes > 0 and coord.offloaded_attn_layers and not use_shared_attn_ring:
         coord.attn_ring = DenseStreamingRingBuffer(
             slot_bytes=max_attn_slab_bytes,
             device=device,
@@ -2041,6 +2467,9 @@ def _finalize_qwen3_vl_dense_offload(model: nn.Module, logger: Any) -> None:
                             coord.register_deepstack_for_gpu_embed(out_g, ds_pin)
             final_outputs.append(out_g)
 
+        del miss_gpu_map
+        if getattr(coord, "hard_limit_mib", 4096.0) <= 2200.0:
+            torch.cuda.empty_cache()
         return tuple(final_outputs)
 
     model._process_image_input = _hooked_process_image_input
@@ -2259,10 +2688,12 @@ def _finalize_qwen3_vl_dense_offload(model: nn.Module, logger: Any) -> None:
         pass
 
     used_after_mib = assert_nvml_under_limit("after_qwen3_vl_dense_offload_init", device_index=device.index)
-    coord.stats["resident_attn_layers"] = k_res_attn
-    coord.stats["resident_mlp_layers"] = k_res_mlp
-    coord.stats["offloaded_attn_layers"] = num_layers - k_res_attn
-    coord.stats["offloaded_mlp_layers"] = num_layers - k_res_mlp
+    act_res_attn = int(sum(1 for x in coord.attn_resident if x))
+    act_res_mlp = int(sum(1 for x in coord.mlp_resident if x))
+    coord.stats["resident_attn_layers"] = act_res_attn
+    coord.stats["resident_mlp_layers"] = act_res_mlp
+    coord.stats["offloaded_attn_layers"] = num_layers - act_res_attn
+    coord.stats["offloaded_mlp_layers"] = num_layers - act_res_mlp
     coord.stats["lm_head_gpu_resident"] = keep_lm_head_gpu
     coord.stats["vit_gpu_resident"] = keep_vit_gpu
     coord.stats["gpu_linear_kernel"] = dplan.gpu_linear_kernel
@@ -2273,11 +2704,22 @@ def _finalize_qwen3_vl_dense_offload(model: nn.Module, logger: Any) -> None:
     coord.stats["pinned_dram_mib"] = round(pinned_dram_bytes / (1024.0 * 1024.0), 2)
     coord.stats["nvml_after_load_mib"] = round(used_after_mib, 2)
 
+    _PACKING_GPU_LOCAL_CPUS = None
+    if orig_thread_aff:
+        try:
+            os.sched_setaffinity(0, orig_thread_aff)
+        except Exception:
+            pass
+
     logger.info(
-        "[Skylet Dense Ready (<= %.2f GiB cap)] Completed in %.2fs | Ring=%.1f MiB | Offload_Slabs=%.1f MiB | "
-        "PyTorch_Alloc=%.1f MiB | NVML_Used=%.1f / %.1f MiB (0 violations!)",
+        "[Skylet Dense Ready (<= %.2f GiB cap)] Completed in %.2fs | ResAttn=%d/%d | ResMLP=%d/%d | Ring=%.1f MiB | "
+        "Offload_Slabs=%.1f MiB | PyTorch_Alloc=%.1f MiB | NVML_Used=%.1f / %.1f MiB (0 violations!)",
         hard_limit_mib / 1024.0,
         time.perf_counter() - t0,
+        act_res_attn,
+        num_layers,
+        act_res_mlp,
+        num_layers,
         coord.stats["ring_vram_mib"],
         coord.stats["pinned_dram_mib"],
         torch.cuda.memory_allocated(device) / (1024.0 * 1024.0),
@@ -2318,7 +2760,7 @@ def install_skylet_dense_patches() -> None:
         )
         for _ in range(80):
             used_pre, _ = get_nvml_used_and_total_mib(self.local_rank)
-            if used_pre <= 768.0:
+            if used_pre <= 128.0:
                 break
             _time.sleep(0.25)
 
@@ -2330,7 +2772,14 @@ def install_skylet_dense_patches() -> None:
         hard_limit = resolve_configured_vram_limit_mib(device_index=self.local_rank)
         used_init, _ = get_nvml_used_and_total_mib(self.local_rank)
         # Calibrate PyTorch allocator cap so `NVML = non_torch_nvml + torch_reserved <= hard_limit`!
-        auto_margin = round(used_init + 150.0, 1)
+        cc_maj, _ = torch.cuda.get_device_capability(self.local_rank)
+        if hard_limit <= 1600.0:
+            lazy_headroom = 10.0 if cc_maj >= 9 else 98.0
+        elif hard_limit <= 2688.0:
+            lazy_headroom = 105.0 if cc_maj >= 9 else 145.0
+        else:
+            lazy_headroom = 150.0
+        auto_margin = round(used_init + lazy_headroom, 1)
         safety_margin = float(os.environ.get("SKYLET_SAFETY_MARGIN_MIB", str(auto_margin)))
         qinfo = apply_vram_quota(
             device_index=self.local_rank,
@@ -2522,18 +2971,27 @@ def install_skylet_dense_patches() -> None:
     vpe.UnquantizedEmbeddingMethod.create_weights = patched_dense_emb_create
 
     orig_lin_create = lin_mod.UnquantizedLinearMethod.create_weights
+    _cached_stream_fp8_load: bool | None = None
 
     def _is_low_dram_fp8_streaming_load() -> bool:
-        raw_h = os.environ.get("SKYLET_HOST_MEM_LIMIT_GB", "").strip().lower()
-        if not raw_h or raw_h in ("auto", "full", "max", "0", "0.0", "none", "unbounded"):
+        nonlocal _cached_stream_fp8_load
+        if _cached_stream_fp8_load is not None:
+            return _cached_stream_fp8_load
+        raw_q = os.environ.get("SKYLET_DENSE_QUANT", "auto").strip().lower()
+        if raw_q not in ("", "auto", "fp8", "w8a16"):
+            _cached_stream_fp8_load = False
             return False
         try:
-            if float(raw_h) > 26.0:
-                return False
-        except ValueError:
-            return False
-        raw_q = os.environ.get("SKYLET_DENSE_QUANT", "auto").strip().lower()
-        return raw_q in ("", "auto", "fp8", "w8a16")
+            from skylet.hw_capabilities import build_hardware_profile
+
+            _cached_stream_fp8_load = bool(build_hardware_profile(0).dense_plan.stream_fp8_on_load)
+        except Exception:
+            raw_h = os.environ.get("SKYLET_HOST_MEM_LIMIT_GB", "").strip().lower()
+            try:
+                _cached_stream_fp8_load = bool(raw_h) and float(raw_h) <= 26.0
+            except ValueError:
+                _cached_stream_fp8_load = False
+        return _cached_stream_fp8_load
 
     def patched_dense_lin_create(
         self,
@@ -2576,7 +3034,13 @@ def install_skylet_dense_patches() -> None:
                         and "_skylet_prequant_fp8_split" not in layer.__dict__
                     ):
                         dev = torch.device("cuda", torch.cuda.current_device())
-                        if cls_name == "RowParallelLinear" and input_size_per_partition > rows and rows >= 3072:
+                        raw_em = os.environ.get("SKYLET_DENSE_EXEC_MODE", "auto").strip().lower()
+                        if (
+                            cls_name == "RowParallelLinear"
+                            and input_size_per_partition > rows
+                            and rows >= 2048
+                            and raw_em not in ("naive_4gb", "gpu_stream")
+                        ):
                             from skylet.hw_capabilities import build_hardware_profile
 
                             cr = build_hardware_profile(dev.index or 0).dense_plan.coop_split_ratio

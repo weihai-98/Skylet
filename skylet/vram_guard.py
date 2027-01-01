@@ -45,7 +45,10 @@ def get_nvml_used_and_total_mib(device_index: int = 0) -> tuple[float, float]:
             h = pynvml.nvmlDeviceGetHandleByUUID(vis.split(",")[device_index].strip())
         else:
             h = pynvml.nvmlDeviceGetHandleByIndex(device_index)
-        mem = pynvml.nvmlDeviceGetMemoryInfo(h)
+        try:
+            mem = pynvml.nvmlDeviceGetMemoryInfo(h, pynvml.nvmlMemory_v2)
+        except Exception:
+            mem = pynvml.nvmlDeviceGetMemoryInfo(h)
         return mem.used / (1024.0 * 1024.0), mem.total / (1024.0 * 1024.0)
     except Exception:
         free_b, tot_b = torch.cuda.mem_get_info(device_index)
@@ -101,8 +104,8 @@ def apply_vram_quota(
     _, total_cuda_bytes = torch.cuda.mem_get_info(device_index)
     total_cuda_mib = total_cuda_bytes / (1024.0 * 1024.0)
 
-    eff_safety_mib = max(128.0, safety_margin_mib)
-    process_cap_mib = max(1024.0, eff_limit_mib - eff_safety_mib)
+    eff_safety_mib = max(32.0, safety_margin_mib)
+    process_cap_mib = max(128.0, eff_limit_mib - eff_safety_mib)
 
     if eff_limit_mib >= total_nvml_mib - 32.0:
         fraction = 1.0

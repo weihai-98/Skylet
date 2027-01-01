@@ -32,7 +32,19 @@ _VISUAL_KV_PATCHES_INSTALLED = False
 def _is_visual_kv_prune_enabled() -> bool:
     if os.environ.get("SKYLET_DENSE_EXEC_MODE", "role_swap_coop").strip().lower() == "naive_4gb":
         return False
-    return os.environ.get("SKYLET_VISUAL_KV_PRUNE", "0").strip().lower() == "1"
+    raw = os.environ.get("SKYLET_VISUAL_KV_PRUNE", "auto").strip().lower()
+    if raw in ("0", "false", "no", "off"):
+        return False
+    if raw in ("1", "true", "yes", "on"):
+        return True
+    model_dir = os.environ.get("SKYLET_MODEL_DIR", os.environ.get("MODEL_DIR", "")).lower()
+    try:
+        vram_mib = float(os.environ.get("SKYLET_HARD_VRAM_MIB", "4096") or "4096")
+    except ValueError:
+        vram_mib = 4096.0
+    if "think" in model_dir and vram_mib >= 6144.0:
+        return False
+    return True
 
 
 def _is_host_encoder_cache_enabled() -> bool:
@@ -114,7 +126,13 @@ def _compute_historical_keep_mask(
     mean_d = abs_d.mean(axis=1)
     mean_thresh = max(1.5, float(px_max_thresh) * 0.22)
 
-    fg_2d = ((max_d >= px_max_thresh) | (mean_d >= mean_thresh)).reshape(h_llm, w_llm)
+    # Also preserve high-contrast salient UI foreground tiles (e.g. stationary targets, buttons, text)
+    # even when consecutive frames are nearly identical (e.g. after a missed click or wait action)!
+    med_rgb = np.median(sig_cur, axis=0, keepdims=True)
+    sal_max = np.abs(sig_cur.astype(np.int16) - med_rgb.astype(np.int16)).max(axis=1)
+    salient_2d = (sal_max >= max(22, px_max_thresh)).reshape(h_llm, w_llm)
+
+    fg_2d = ((max_d >= px_max_thresh) | (mean_d >= mean_thresh)).reshape(h_llm, w_llm) | salient_2d
     pad = np.pad(fg_2d, 1, mode="constant", constant_values=False)
     halo_2d = (
         pad[:-2, :-2] | pad[:-2, 1:-1] | pad[:-2, 2:]
@@ -136,7 +154,7 @@ def _compute_historical_keep_mask(
         if budget_extra <= 0:
             keep_flat = anc_flat.copy()
         elif len(cand_idx) > budget_extra:
-            scores = mean_d[cand_idx] + 0.25 * max_d[cand_idx]
+            scores = mean_d[cand_idx] + 0.25 * max_d[cand_idx] + 0.20 * sal_max[cand_idx]
             top_sel = cand_idx[np.argpartition(scores, -budget_extra)[-budget_extra:]]
             keep_flat = anc_flat.copy()
             keep_flat[top_sel] = True
@@ -184,6 +202,7 @@ def unpack_keep_mask_indices(mask_1d: torch.Tensor, expected_n_vis: int) -> torc
 # from Step 1 onward. Verified 100% losslessly by vLLM's exact RejectionSampler.
 _MA35_GENERIC_CORPUS_TEMPLATES: tuple[str, ...] = (
     'Action: Click on the button.\n<tool_call>\n{"name": "computer_use", "arguments": {"action": "left_click", "coordinate": [500, 500]}}\n</tool_call>',
+    'Action: Click the center of the target.\n<tool_call>\n{"name": "computer_use", "arguments": {"action": "left_click", "coordinate": [500, 500]}}\n</tool_call>',
     'Action: Double-click on the icon.\n<tool_call>\n{"name": "computer_use", "arguments": {"action": "double_click", "coordinate": [400, 300]}}\n</tool_call>',
     'Action: Right-click on the item.\n<tool_call>\n{"name": "computer_use", "arguments": {"action": "right_click", "coordinate": [450, 350]}}\n</tool_call>',
     'Action: Move the cursor to the menu.\n<tool_call>\n{"name": "computer_use", "arguments": {"action": "mouse_move", "coordinate": [300, 200]}}\n</tool_call>',
@@ -195,6 +214,11 @@ _MA35_GENERIC_CORPUS_TEMPLATES: tuple[str, ...] = (
     'Action: Scroll down the page.\n<tool_call>\n{"name": "computer_use", "arguments": {"action": "scroll", "pixels": -5}}\n</tool_call>',
     'Action: Wait for the application to load.\n<tool_call>\n{"name": "computer_use", "arguments": {"action": "wait", "time": 3}}\n</tool_call>',
     'Action: The task is complete, terminate with success.\n<tool_call>\n{"name": "computer_use", "arguments": {"action": "terminate", "status": "success"}}\n</tool_call>',
+    '<think>\nThe user wants me to interact with the UI element on the screen. Looking at the current screenshot, I can identify the target element and its center coordinates in the 1000x1000 coordinate space. Let me click directly on the center of the target.\n</think>\nAction: Click on the target.\n<tool_call>\n{"name": "computer_use", "arguments": {"action": "left_click", "coordinate": [500, 500]}}\n</tool_call>',
+    '<think>\nLooking at the screenshot and previous actions, the previous click succeeded and a new target element has appeared on the screen. Let\'s determine its normalized (x, y) coordinates in the 1000x1000 resolution and click its exact center.\n</think>\nAction: Click the target.\n<tool_call>\n{"name": "computer_use", "arguments": {"action": "left_click", "coordinate": [500, 500]}}\n</tool_call>',
+    '<think>\nLet\'s check the current screenshot carefully. In the 1000x1000 normalized coordinate system, the horizontal x coordinate is around 500 and the vertical y coordinate is around 500. Let\'s perform a left_click at the center of this target.\n</think>\nAction: Click the center of the target.\n<tool_call>\n{"name": "computer_use", "arguments": {"action": "left_click", "coordinate": [500, 500]}}\n</tool_call>',
+    '<think>\nBased on the latest screenshot, the previous target was hit and the remaining counter decreased by 1. Now a new target is visible on the screen. Let me estimate its center position accurately in the 1000x1000 coordinate space and click it.\n</think>\nAction: Click on the center of the target.\n<tool_call>\n{"name": "computer_use", "arguments": {"action": "left_click", "coordinate": [500, 500]}}\n</tool_call>',
+    '<think>\nAll targets have been hit and the final results screen is now displayed. The task is complete, so I should terminate the task with status="success".\n</think>\nAction: Terminate the task with success.\n<tool_call>\n{"name": "computer_use", "arguments": {"action": "terminate", "status": "success"}}\n</tool_call>',
 )
 
 

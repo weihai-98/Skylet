@@ -247,8 +247,12 @@ def main() -> None:
             for idx, h, gname in handles:
                 try:
                     util = pynvml.nvmlDeviceGetUtilizationRates(h)
-                    mem = pynvml.nvmlDeviceGetMemoryInfo(h)
+                    try:
+                        mem = pynvml.nvmlDeviceGetMemoryInfo(h, pynvml.nvmlMemory_v2)
+                    except Exception:
+                        mem = pynvml.nvmlDeviceGetMemoryInfo(h)
                     m_used = round(mem.used / (1024.0 * 1024.0), 2)
+                    m_resv = round(getattr(mem, "reserved", 0) / (1024.0 * 1024.0), 2)
                     m_tot = round(mem.total / (1024.0 * 1024.0), 2)
                     proc_sum_mb = 0.0
                     proc_list = []
@@ -275,6 +279,7 @@ def main() -> None:
                             "gpu_util_pct": float(util.gpu),
                             "gpu_mem_bw_util_pct": float(util.memory),
                             "gpu_mem_used_mb": m_used,
+                            "gpu_mem_driver_reserved_mb": m_resv,
                             "gpu_mem_total_mb": m_tot,
                             "proc_vram_sum_mb": round(proc_sum_mb, 2),
                             "processes": proc_list,

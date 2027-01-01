@@ -82,6 +82,8 @@ def _has_visible_nvidia_gpu_no_cuda_init() -> bool:
 def cmd_doctor(args: argparse.Namespace) -> int:
     from skylet.hw_capabilities import build_hardware_profile, discover_cpu_profile
 
+    if getattr(args, "model", None):
+        os.environ["SKYLET_MODEL_DIR"] = str(Path(args.model).expanduser().resolve())
     _apply_resource_cli_overrides_to_env(args, os.environ)
 
     report: dict = {
@@ -173,8 +175,10 @@ def cmd_doctor(args: argparse.Namespace) -> int:
         print(f"  Host DRAM Limit  : <= {prof.cpu.configured_host_mem_limit_gib:.1f} / {prof.cpu.host_total_ram_gib:.1f} GiB ({prof.cpu.effective_mem_bw_gbs:.1f} GB/s `{prof.cpu.mem_bw_tier}`)")
         print(f"  35B MoE Plan     : Dense=`{prof.plan.gpu_dense_mode}` | CPU_MoE=`{prof.plan.moe_dtype}` | KV=`{prof.plan.kv_cache_dtype}` | PLE=`{prof.plan.ple_offload_mode}` | MTP-k={prof.plan.recommended_mtp_k} | HotExp={prof.plan.gpu_hot_experts_per_layer}/L")
         print(
-            f"  8B Dense VLM Plan: Kernel=`{dp.gpu_linear_kernel}` | KV=`{dp.kv_cache_dtype}` ({dp.kv_cache_memory_bytes / (1024**2):.0f} MiB, max_len={dp.recommended_max_model_len}) | "
-            f"EstRes={dp.est_resident_attn_layers}/36 Attn, {dp.est_resident_mlp_layers}/36 MLP | CoopSplit={dp.coop_split_ratio:.4f} | DRAM=`{dp.host_dram_tier}` (Embed=`{dp.embed_offload_mode}`)"
+            f"  Dense VLM Plan   : Model=`{dp.model_name}` ({dp.num_layers}L, H={dp.hidden_size}, I={dp.intermediate_size}) | "
+            f"Kernel=`{dp.gpu_linear_kernel}` | KV=`{dp.kv_cache_dtype}` ({dp.kv_cache_memory_bytes / (1024**2):.0f} MiB, max_len={dp.recommended_max_model_len}) | "
+            f"EstRes={dp.est_resident_attn_layers}/{dp.num_layers} Attn, {dp.est_resident_mlp_layers}/{dp.num_layers} MLP | "
+            f"CoopSplit={dp.coop_split_ratio:.4f} | Spec=`{dp.recommended_spec_method}:{dp.recommended_spec_tokens}` | DRAM=`{dp.host_dram_tier}` (StreamFP8={dp.stream_fp8_on_load})"
         )
     elif "cpu_profile" in report:
         cp = report["cpu_profile"]
@@ -292,11 +296,17 @@ def cmd_serve_openai(args: argparse.Namespace) -> int:
         env["SKYLET_DENSE_KV_DTYPE"] = args.kv_cache_dtype
     env["NO_PROXY"] = "127.0.0.1,localhost,::1"
     env["no_proxy"] = "127.0.0.1,localhost,::1"
+    env.setdefault("CUDA_MODULE_LOADING", "LAZY")
+    env.setdefault("CUBLAS_WORKSPACE_CONFIG", ":0:0")
     env.setdefault("PYTORCH_CUDA_ALLOC_CONF", "expandable_segments:False,max_split_size_mb:64")
 
     # Resolve multi-hardware adaptive plan (NVML-based, zero MainProcess CUDA context!) & enforce core cap pre-exec
+    os.environ["MODEL_DIR"] = str(model_dir)
+    os.environ["SKYLET_MODEL_DIR"] = str(model_dir)
     os.environ.update({k: v for k, v in env.items() if k.startswith("SKYLET_")})
     prof = build_hardware_profile(0)
+    if prof.gpu.configured_vram_limit_mib <= 9216.0:
+        env.setdefault("VLLM_FLASHINFER_WORKSPACE_BUFFER_SIZE", str(32 * 1024 * 1024))
     dp = prof.dense_plan
     try:
         from skylet.numa_guard import select_core_partition
@@ -336,14 +346,15 @@ def cmd_serve_openai(args: argparse.Namespace) -> int:
     )
     if args.kv_cache_memory_bytes is not None:
         eff_kv_bytes = args.kv_cache_memory_bytes
-    elif abs(prof.gpu.configured_vram_limit_mib - 4096.0) < 16.0 and eff_kv_dt == "fp8":
-        # Preserve exact proven 4GB benchmark KV anchor (`985,661,440` B for Skylet, `1,006,632,960` B for naive_4gb)
+    elif abs(prof.gpu.configured_vram_limit_mib - 4096.0) < 16.0 and eff_kv_dt == "fp8" and dp.num_layers == 36 and dp.hidden_size == 4096:
+        # Preserve exact proven 4GB 8B benchmark KV anchor (`985,661,440` B for Skylet, `1,006,632,960` B for naive_4gb)
         eff_kv_bytes = 1006632960 if eff_exec == "naive_4gb" else 985661440
     else:
         eff_kv_bytes = dp.kv_cache_memory_bytes
 
     eff_spec_method = dp.recommended_spec_method if args.spec_method == "auto" else args.spec_method
     eff_spec_tokens = args.num_spec_tokens if args.num_spec_tokens is not None else dp.recommended_spec_tokens
+    corpus_toks = 16384 if prof.gpu.configured_vram_limit_mib <= 1600.0 else 65536
 
     cmd = [
         sys.executable,
@@ -375,7 +386,7 @@ def cmd_serve_openai(args: argparse.Namespace) -> int:
         "--kv-cache-memory",
         str(eff_kv_bytes),
         "--mm-processor-kwargs",
-        '{"size":{"longest_edge":3072000,"shortest_edge":65536}}',
+        f'{{"size":{{"longest_edge":{573440 if prof.gpu.configured_vram_limit_mib <= 1600.0 else (1310720 if prof.gpu.configured_vram_limit_mib <= 2688.0 else 3072000)},"shortest_edge":65536}}}}',
         "--limit-mm-per-prompt",
         '{"image":5,"video":0}',
         "--allowed-local-media-path",
@@ -388,7 +399,7 @@ def cmd_serve_openai(args: argparse.Namespace) -> int:
             spec_cfg = {
                 "method": "suffix",
                 "num_speculative_tokens": eff_spec_tokens,
-                "suffix_decoding_corpus_tokens": 32768,
+                "suffix_decoding_corpus_tokens": corpus_toks,
             }
         else:
             spec_cfg = {
@@ -526,6 +537,7 @@ def main(argv: list[str] | None = None) -> int:
         )
 
     p_doc = sub.add_parser("doctor", help="Inspect CPU 5-ISA kernels, GPU track, DRAM tier & adaptive execution plans")
+    p_doc.add_argument("--model", default="", help="Optional Dense VLM directory to preview exact model-scale execution plan")
     p_doc.add_argument("--json", action="store_true", help="Emit machine-readable JSON")
     _add_hw_quota_args(p_doc)
     p_doc.set_defaults(func=cmd_doctor)
@@ -584,6 +596,8 @@ def main(argv: list[str] | None = None) -> int:
 
     args = ap.parse_args(argv)
     if getattr(args, "subcmd", "") in ("serve", "serve-openai"):
+        if getattr(args, "model", None):
+            os.environ["SKYLET_MODEL_DIR"] = str(Path(args.model).expanduser().resolve())
         _apply_resource_cli_overrides_to_env(args, os.environ)
         raw_mc = os.environ.get("SKYLET_MAX_CORES", "").strip().lower()
         if raw_mc and raw_mc not in ("auto", "full", "max", "all", "0", "none", "unbounded"):

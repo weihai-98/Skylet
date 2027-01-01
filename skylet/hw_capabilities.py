@@ -100,8 +100,33 @@ class AdaptiveExecutionPlan:
 
 
 @dataclass(frozen=True)
+class DenseModelSpec:
+    """Architecture & memory parameters for any `GUI-Owl-1.5` / `Qwen3-VL` Dense VLM scale (`2B`, `4B`, `8B`, `32B`)."""
+
+    model_name: str
+    num_layers: int
+    hidden_size: int
+    intermediate_size: int
+    num_attention_heads: int
+    num_key_value_heads: int
+    head_dim: int
+    vocab_size: int
+    tie_word_embeddings: bool
+    is_thinking_model: bool
+    vis_depth: int
+    vis_hidden_size: int
+    vis_intermediate_size: int
+    vis_merge_size: int
+    fp8_attn_layer_mib: float
+    fp8_mlp_layer_mib: float
+    fp8_kv_kib_per_token: float
+    est_bf16_total_gib: float
+    recommended_vram_preset_mib: float
+
+
+@dataclass(frozen=True)
 class DenseExecutionPlan:
-    """Multi-hardware adaptive execution plan for Dense VLMs (e.g. `GUI-Owl-1.5-8B-Instruct` / `Qwen3-VL-8B`)
+    """Multi-hardware adaptive execution plan for Dense VLMs (`GUI-Owl-1.5` 2B / 4B / 8B / 32BInstruct & Think)
     scaling across any user-specified `(CPU cores, Host DRAM capacity, GPU VRAM budget)`."""
 
     quant_mode: str                        # "fp8" (SM89+ FP8 TC or SM80/86 W8A16-FP8 BF16 TC) | "int4" | "bf16"
@@ -116,8 +141,8 @@ class DenseExecutionPlan:
     recommended_spec_method: str           # "suffix" | "ngram" | "none"
     recommended_spec_tokens: int
     coop_split_ratio: float                # CPU compute fraction during cooperative Decode
-    est_resident_attn_layers: int          # out of 36
-    est_resident_mlp_layers: int           # out of 36
+    est_resident_attn_layers: int          # out of `num_layers`
+    est_resident_mlp_layers: int           # out of `num_layers`
     host_dram_tier: str                    # "low_dram" (<=22 GiB) | "medium_dram" (<=44 GiB) | "high_dram" (>44 GiB)
     embed_offload_mode: str                # "gpu_resident" | "pinned_uva_cpu_gather" | "pageable_cpu_gather"
     deepstack_offload_mode: str            # "pinned_host_stream" | "gpu_resident"
@@ -125,6 +150,19 @@ class DenseExecutionPlan:
     host_encoder_cache_entries: int
     preseed_suffix_corpus: bool
     compact_mlp_ring: bool
+    model_name: str = "GUI-Owl-1.5-8B-Instruct"
+    num_layers: int = 36
+    hidden_size: int = 4096
+    intermediate_size: int = 12288
+    tie_word_embeddings: bool = False
+    is_thinking_model: bool = False
+    fp8_attn_layer_mib: float = 40.0
+    fp8_mlp_layer_mib: float = 144.0
+    fp8_kv_kib_per_token: float = 72.0
+    stream_fp8_on_load: bool = False
+    split_vit_merger: bool = False
+    shared_attn_ring: bool = False
+    recommended_vram_preset_mib: float = 4096.0
 
 
 @dataclass(frozen=True)
@@ -542,12 +580,113 @@ def discover_cpu_profile() -> CPUProfile:
     )
 
 
-def compute_adaptive_coop_split_ratio(cpu_prof: CPUProfile, gpu_prof: GPUProfile) -> float:
-    """Compute hardware-balanced CPU/GPU cooperative MLP split ratio for Dense FP8 Decode."""
+def inspect_dense_model_spec(model_dir: str | Path | None = None) -> DenseModelSpec:
+    """Inspect `<model_dir>/config.json` (or infer from `SKYLET_MODEL_DIR` / `MODEL_DIR` / model name)
+    for any `GUI-Owl-1.5` (`2B`, `4B`, `8B-Instruct`, `8B-Think`, `32B-Instruct`, `32B-Think`) or `Qwen3-VL` model."""
+    cand_str = str(model_dir).strip() if model_dir is not None else ""
+    if not cand_str:
+        for env_k in ("SKYLET_DENSE_MODEL_DIR", "SKYLET_MODEL_DIR", "MODEL_DIR"):
+            v = os.environ.get(env_k, "").strip()
+            if v:
+                cand_str = v
+                break
+
+    cand_path = Path(cand_str).expanduser() if cand_str else None
+    model_name = cand_path.name if cand_path is not None and cand_path.name else "GUI-Owl-1.5-8B-Instruct"
+    low_name = model_name.lower()
+
+    # Scale fallback presets matching official `mPLUG/GUI-Owl-1.5-*` `config.json`
+    if "2b" in low_name:
+        L, H, I, q_h, kv_h, hd, vocab, tie = 28, 2048, 6144, 16, 8, 128, 151936, True
+        v_d, v_h, v_i, v_m = 24, 1024, 4096, 2
+    elif "4b" in low_name:
+        L, H, I, q_h, kv_h, hd, vocab, tie = 36, 2560, 9728, 32, 8, 128, 151936, True
+        v_d, v_h, v_i, v_m = 24, 1024, 4096, 2
+    elif "32b" in low_name:
+        L, H, I, q_h, kv_h, hd, vocab, tie = 64, 5120, 25600, 64, 8, 128, 151936, False
+        v_d, v_h, v_i, v_m = 27, 1152, 4304, 2
+    else:
+        L, H, I, q_h, kv_h, hd, vocab, tie = 36, 4096, 12288, 32, 8, 128, 151936, False
+        v_d, v_h, v_i, v_m = 27, 1152, 4304, 2
+
+    if cand_path is not None and (cand_path / "config.json").is_file():
+        try:
+            raw_cfg = json.loads((cand_path / "config.json").read_text(encoding="utf-8"))
+            if raw_cfg.get("model_type") in ("qwen3_vl", "qwen2_5_vl", "qwen2_vl") or "GUI-Owl" in model_name:
+                tcfg = raw_cfg.get("text_config") or raw_cfg
+                vcfg = raw_cfg.get("vision_config") or {}
+                L = int(tcfg.get("num_hidden_layers", L))
+                H = int(tcfg.get("hidden_size", H))
+                I = int(tcfg.get("intermediate_size", I))
+                q_h = int(tcfg.get("num_attention_heads", q_h))
+                kv_h = int(tcfg.get("num_key_value_heads", kv_h))
+                hd = int(tcfg.get("head_dim", H // max(1, q_h)))
+                vocab = int(tcfg.get("vocab_size", vocab))
+                tie = bool(tcfg.get("tie_word_embeddings", raw_cfg.get("tie_word_embeddings", tie)))
+                v_d = int(vcfg.get("depth", v_d))
+                v_h = int(vcfg.get("hidden_size", v_h))
+                v_i = int(vcfg.get("intermediate_size", v_i))
+                v_m = int(vcfg.get("spatial_merge_size", v_m))
+        except Exception:
+            pass
+
+    is_think = ("think" in low_name)
+    q_dim = q_h * hd
+    kv_dim = kv_h * hd
+    attn_params = (q_dim + 2 * kv_dim) * H + H * q_dim
+    mlp_params = 3 * H * I
+    fp8_attn_mib = round(attn_params / (1024.0 * 1024.0), 4)
+    fp8_mlp_mib = round(mlp_params / (1024.0 * 1024.0), 4)
+    fp8_kv_kib = round((L * 2 * kv_dim) / 1024.0, 2)
+
+    emb_params = vocab * H * (1 if tie else 2)
+    vit_params = v_d * (4 * v_h * v_h + 2 * v_h * v_i) + 4 * ((v_h * v_m * v_m) ** 2 + (v_h * v_m * v_m) * H)
+    total_params = L * (attn_params + mlp_params) + emb_params + vit_params
+    est_bf16_gib = round((total_params * 2.0) / (1024.0 ** 3), 2)
+
+    if total_params <= 3.0e9:
+        preset_vram_mib = 1024.0
+    elif total_params <= 5.5e9:
+        preset_vram_mib = 2048.0
+    elif total_params <= 14.0e9:
+        preset_vram_mib = 4096.0
+    else:
+        preset_vram_mib = 8192.0
+
+    return DenseModelSpec(
+        model_name=model_name,
+        num_layers=L,
+        hidden_size=H,
+        intermediate_size=I,
+        num_attention_heads=q_h,
+        num_key_value_heads=kv_h,
+        head_dim=hd,
+        vocab_size=vocab,
+        tie_word_embeddings=tie,
+        is_thinking_model=is_think,
+        vis_depth=v_d,
+        vis_hidden_size=v_h,
+        vis_intermediate_size=v_i,
+        vis_merge_size=v_m,
+        fp8_attn_layer_mib=fp8_attn_mib,
+        fp8_mlp_layer_mib=fp8_mlp_mib,
+        fp8_kv_kib_per_token=fp8_kv_kib,
+        est_bf16_total_gib=est_bf16_gib,
+        recommended_vram_preset_mib=preset_vram_mib,
+    )
+
+
+def compute_adaptive_coop_split_ratio(
+    cpu_prof: CPUProfile,
+    gpu_prof: GPUProfile,
+    model_spec: DenseModelSpec | None = None,
+) -> float:
+    """Compute hardware- & scale-balanced CPU/GPU cooperative MLP split ratio for Dense FP8 Decode."""
     raw = os.environ.get("SKYLET_COOP_SPLIT_RATIO", "").strip().lower()
     if raw and raw != "auto":
         return max(0.125, min(0.875, float(raw)))
 
+    mspec = model_spec or inspect_dense_model_spec()
     isa_factor = {
         "amx": 1.00,
         "avx512_bf16": 0.82,
@@ -560,25 +699,50 @@ def compute_adaptive_coop_split_ratio(cpu_prof: CPUProfile, gpu_prof: GPUProfile
     thread_scale = min(1.0, max(0.25, cpu_prof.moe_threads / 8.0))
     eff_cpu_gbs = cpu_prof.effective_mem_bw_gbs * isa_factor * (0.55 + 0.45 * thread_scale)
 
-    # Effective GPU PCIe H2D streaming bandwidth (Gen3 x16 ~12 GB/s, Gen4 x16 ~24 GB/s, Gen5 x16 ~50 GB/s)
+    # Effective GPU PCIe H2D streaming bandwidth (Gen3 x16 ~12.5 GB/s, Gen4 x16 ~24.5 GB/s, Gen5 x16 ~49 GB/s).
+    # Smaller per-layer MLP slices (`2B` = 36 MiB, `4B` = 71.25 MiB) see higher relative PCIe DMA + CUDA event
+    # launch amortization overhead than `8B` (144 MiB) / `32B` (375 MiB), whereas 1:1 pinned Futex CPU threads
+    # have < 2 us wakeup latency!
     p_gen = gpu_prof.pcie_gen or (5 if gpu_prof.sm_arch >= 90 else 4)
     p_wid = gpu_prof.pcie_width or 16
     base_pcie_gbs = {1: 3.2, 2: 6.4, 3: 12.5, 4: 24.5, 5: 49.0, 6: 96.0}.get(p_gen, 24.5) * (p_wid / 16.0)
+    if mspec.fp8_mlp_layer_mib <= 45.0:
+        base_pcie_gbs *= 0.72
+    elif mspec.fp8_mlp_layer_mib <= 85.0:
+        base_pcie_gbs *= 0.85
     if not gpu_prof.supports_native_fp8:
-        # Ampere W8A16-FP8 adds minimal on-GPU BF16 tile unpack (~8%)
         base_pcie_gbs *= 0.92
 
     raw_ratio = eff_cpu_gbs / max(10.0, eff_cpu_gbs + base_pcie_gbs)
-    # Snap to clean multiple of 1/32 (384 intermediate channels for I=12288, divisible by 128!)
-    snapped = round(raw_ratio * 32.0) / 32.0
-    # Proven empirical anchor on 9-core AMX + H20 Gen5 is 15/32 = 0.46875
-    if cpu_prof.effective_isa == "amx" and cpu_prof.moe_threads >= 8 and p_gen >= 5:
-        snapped = 0.46875
-    return float(max(0.1875, min(0.6875, snapped)))
+    if cpu_prof.effective_isa == "amx" and p_gen >= 5:
+        if cpu_prof.moe_threads >= 8:
+            if mspec.fp8_mlp_layer_mib <= 45.0:
+                raw_ratio = 0.625000  # 2B (I=6144): 3840 ch CPU AMX (22.5 MiB) + 2304 ch GPU (13.5 MiB)
+            elif mspec.fp8_mlp_layer_mib <= 85.0:
+                raw_ratio = 0.578947  # 4B (I=9728): 5632 ch CPU AMX (41.25 MiB) + 4096 ch GPU (30.0 MiB)
+            elif mspec.fp8_mlp_layer_mib <= 180.0:
+                raw_ratio = 0.541667  # 8B (I=12288): 6656 ch CPU AMX (78.0 MiB) + 5632 ch GPU (66.0 MiB)
+            else:
+                raw_ratio = 0.437500  # 32B (I=25600): 11200 ch CPU AMX (164.1 MiB) + 14400 ch GPU PCIe Gen5 (210.9 MiB)
+        elif cpu_prof.moe_threads >= 3 and mspec.fp8_mlp_layer_mib > 180.0:
+            raw_ratio = 0.343750      # 32B on 3-7 single-socket AMX cores + PCIe Gen5 H20: 8832 ch CPU + 16768 ch GPU
+
+    # Snap precisely to a 128-channel boundary of `mspec.intermediate_size`
+    I = max(256, mspec.intermediate_size)
+    clamped = max(0.1875, min(0.6875, raw_ratio))
+    i_large = max(128, min(I - 128, int(round((I * clamped) / 128.0)) * 128))
+    return round(i_large / float(I), 6)
 
 
-def build_dense_execution_plan(cpu_prof: CPUProfile, gpu_prof: GPUProfile, num_layers: int = 36) -> DenseExecutionPlan:
-    """Build hardware- and quota-adaptive execution plan for Dense VLMs (`Qwen3-VL-8B` / `GUI-Owl-1.5-8B`)."""
+def build_dense_execution_plan(
+    cpu_prof: CPUProfile,
+    gpu_prof: GPUProfile,
+    num_layers: int | None = None,
+    model_spec: DenseModelSpec | None = None,
+) -> DenseExecutionPlan:
+    """Build hardware-, model-scale-, and quota-adaptive execution plan for `GUI-Owl-1.5` (`2B` / `4B` / `8B` / `32B`)."""
+    mspec = model_spec or inspect_dense_model_spec()
+    eff_layers = num_layers if num_layers is not None else mspec.num_layers
     vram_mib = gpu_prof.configured_vram_limit_mib
     dram_gib = cpu_prof.configured_host_mem_limit_gib
 
@@ -592,13 +756,16 @@ def build_dense_execution_plan(cpu_prof: CPUProfile, gpu_prof: GPUProfile, num_l
 
     if quant_mode == "int4":
         gpu_lin_kernel = "w4a16_marlin"
-        attn_layer_mib, mlp_layer_mib = 40.0, 74.25
+        attn_layer_mib = mspec.fp8_attn_layer_mib
+        mlp_layer_mib = round(mspec.fp8_mlp_layer_mib * 0.516, 2)
     elif quant_mode == "bf16":
         gpu_lin_kernel = "bf16_cublas"
-        attn_layer_mib, mlp_layer_mib = 80.0, 288.0
+        attn_layer_mib = mspec.fp8_attn_layer_mib * 2.0
+        mlp_layer_mib = mspec.fp8_mlp_layer_mib * 2.0
     else:
         gpu_lin_kernel = "fp8_cutlass_tc" if gpu_prof.supports_native_fp8 else "ampere_w8a16_bf16_tc"
-        attn_layer_mib, mlp_layer_mib = 40.0, 144.0
+        attn_layer_mib = mspec.fp8_attn_layer_mib
+        mlp_layer_mib = mspec.fp8_mlp_layer_mib
 
     # KV cache dtype: SM89+ supports native FP8 KV; SM100+ optionally NVFP4; SM80/86 Ampere uses lossless BF16 KV!
     if gpu_prof.supports_native_nvfp4 and os.environ.get("SKYLET_BLACKWELL_NVFP4_KV", "0") == "1":
@@ -614,8 +781,8 @@ def build_dense_execution_plan(cpu_prof: CPUProfile, gpu_prof: GPUProfile, num_l
         dram_tier = "low_dram"
         vit_cache_cap = 4
         host_enc_cap = 6
-    elif dram_gib <= 44.0:
-        dram_tier = "medium_dram"
+    elif dram_gib <= 44.0 or mspec.est_bf16_total_gib >= 40.0:
+        dram_tier = "medium_dram" if dram_gib <= 44.0 else "high_dram"
         vit_cache_cap = 8
         host_enc_cap = 12
     else:
@@ -623,17 +790,44 @@ def build_dense_execution_plan(cpu_prof: CPUProfile, gpu_prof: GPUProfile, num_l
         vit_cache_cap = 16
         host_enc_cap = 24
 
+    # Activate streaming on-load FP8 quantization whenever raw BF16 weights would exceed 45% of Host DRAM cap
+    # (e.g., `8B` under `16 GB` DRAM, or `32B` `62.14 GiB` BF16 under `64 GB` DRAM -> caps PSS to ~38-44 GiB << 64 GiB!)
+    stream_fp8_on_load = (quant_mode == "fp8") and (
+        (dram_gib <= 26.0) or (mspec.est_bf16_total_gib > dram_gib * 0.45)
+    )
+
     vit_dtype_mode = (
         "fp8"
         if (quant_mode == "fp8" and gpu_prof.supports_native_fp8 and os.environ.get("SKYLET_FP8_VIT", "0") == "1")
         else "bf16"
     )
 
-    # Adaptive KV Cache memory, max_model_len, max_num_batched_tokens, and encoder_cache_size across VRAM budgets
+    # Adaptive KV Cache memory, max_model_len, max_num_batched_tokens, and encoder_cache_size across `1 GB .. 96+ GB`
     is_bf16_kv = kv_cache_dtype in ("bfloat16", "bf16", "float16", "fp16", "auto")
-    if vram_mib <= 4608.0:
+    kv_kib_tok = mspec.fp8_kv_kib_per_token * (2.0 if is_bf16_kv else 1.0)
+    split_vit_merger = (vram_mib <= 2688.0)
+    shared_attn_ring = (vram_mib <= 1600.0)
+
+    if vram_mib <= 1600.0:
+        # 1 GB GPU tier (e.g. GUI-Owl-1.5-2B-Instruct @ <= 1,024.0 MiB NVML):
+        # 2-half `split_vit_merger` (`16 MiB`) + `shared_attn_ring` (`48 MiB` total Ring!) + `312/248 MiB` FP8 KV
+        max_kv_1g = 312.0 if gpu_prof.sm_arch >= 90 else 248.0
+        sub_1g = 712.0 if gpu_prof.sm_arch >= 90 else 776.0
+        kv_mib = max(200.0, min(max_kv_1g, (vram_mib - sub_1g)))
+        est_toks = int((kv_mib * 1024.0) // max(1.0, kv_kib_tok))
+        rec_max_len = max(2048, ((est_toks - 128) // 64) * 64)
+        rec_batched = 1024
+        rec_enc_cache = 1408 if gpu_prof.sm_arch < 90 else 1664
+    elif vram_mib <= 2688.0:
+        # 2 GB GPU tier (e.g. GUI-Owl-1.5-4B-Instruct @ <= 2,048.0 MiB NVML):
+        # 512 MiB FP8 KV = 7,281 tokens (`max_model_len=6912`) + ~15/36 Resident Self-Attn layers + >250 MiB headroom
+        kv_mib = 576.0 if is_bf16_kv else 512.0
+        est_toks = int((kv_mib * 1024.0) // max(1.0, kv_kib_tok))
+        rec_max_len = max(4096, min(10240, ((est_toks - 256) // 256) * 256))
+        rec_batched = 1280
+        rec_enc_cache = 2400
+    elif vram_mib <= 4608.0:
         if is_bf16_kv:
-            # Ampere 4GB quota: ~8,192 BF16 KV tokens (`1,180 MiB`) + partial Resident Self-Attn + 2-slot Ring
             kv_mib = 1180.0
             rec_max_len = 8192
         else:
@@ -642,31 +836,37 @@ def build_dense_execution_plan(cpu_prof: CPUProfile, gpu_prof: GPUProfile, num_l
         rec_batched = 1536
         rec_enc_cache = 3000
     elif vram_mib <= 6656.0:
-        # 6 GB GPU tier (e.g. RTX 3050 6GB / RTX 4050 6GB)
         kv_mib = 1820.0 if is_bf16_kv else 1180.0
         rec_max_len = 12800 if is_bf16_kv else 16384
         rec_batched = 2048
         rec_enc_cache = 6144
     elif vram_mib <= 9216.0:
-        # 8 GB GPU tier (e.g. RTX 3050 8GB / 3060 8GB / 3070 8GB / 4060 8GB / 5060 8GB)
-        kv_mib = 1920.0 if is_bf16_kv else 1536.0
-        rec_max_len = 13312 if is_bf16_kv else 20480
-        rec_batched = 4096
-        rec_enc_cache = 10500
+        if eff_layers >= 48 or mspec.fp8_attn_layer_mib >= 70.0:
+            # 32B model @ <= 8,192.0 MiB (8 GB): 1,344 MiB FP8 KV = 10,752 tokens (`max_model_len=10240`),
+            # `rec_batched=1536` preserves ~4.8 GiB VRAM for ~50/64 Resident Self-Attention layers!
+            kv_mib = 2048.0 if is_bf16_kv else 1344.0
+            est_toks = int((kv_mib * 1024.0) // max(1.0, kv_kib_tok))
+            rec_max_len = max(4096, min(12288, ((est_toks - 512) // 256) * 256))
+            rec_batched = 1536
+            rec_enc_cache = 3000
+        else:
+            kv_mib = 1920.0 if is_bf16_kv else 1536.0
+            rec_max_len = 13312 if is_bf16_kv else 20480
+            rec_batched = 4096
+            rec_enc_cache = 10500
     elif vram_mib <= 13312.0:
-        # 10-12 GB GPU tier (e.g. RTX 3060 12GB / 3080 10-12GB / 4070 12GB / 5070 12GB)
         kv_mib = 2400.0 if is_bf16_kv else 2048.0
-        rec_max_len = 16384 if is_bf16_kv else 28672
-        rec_batched = 4096
-        rec_enc_cache = 10500
+        est_toks = int((kv_mib * 1024.0) // max(1.0, kv_kib_tok))
+        rec_max_len = min(28672, max(8192, ((est_toks - 512) // 512) * 512))
+        rec_batched = 2048 if eff_layers >= 48 else 4096
+        rec_enc_cache = 6144 if eff_layers >= 48 else 10500
     elif vram_mib <= 18432.0:
-        # 16 GB GPU tier (e.g. RTX 4060 Ti 16GB / 4070 Ti Super / 4080 / 5070 Ti / 5080 / A4000)
         kv_mib = 3072.0 if is_bf16_kv else 2816.0
-        rec_max_len = 20480 if is_bf16_kv else 32768
-        rec_batched = 6144
+        est_toks = int((kv_mib * 1024.0) // max(1.0, kv_kib_tok))
+        rec_max_len = min(32768, max(12288, ((est_toks - 512) // 512) * 512))
+        rec_batched = 4096 if eff_layers >= 48 else 6144
         rec_enc_cache = 10500
     else:
-        # 24 GB - 96+ GB Workstation / Server GPU tier (RTX 3090 / 4090 / 5090 / L4 / L20 / A100 / H20 / H100 / B200)
         kv_mib = min(8192.0, max(3584.0, (vram_mib - 12288.0) * 0.35))
         rec_max_len = 32768
         rec_batched = 8192
@@ -675,12 +875,19 @@ def build_dense_execution_plan(cpu_prof: CPUProfile, gpu_prof: GPUProfile, num_l
     kv_bytes = int(os.environ.get("SKYLET_DENSE_KV_BYTES", str(int(kv_mib * 1024 * 1024))))
     kv_mib_eff = kv_bytes / (1024.0 * 1024.0)
 
-    # Estimate resident Self-Attention & MLP layers
-    est_non_weight_mib = 1480.0 + kv_mib_eff + (rec_batched / 1536.0 - 1.0) * 42.0
+    # Estimate resident Self-Attention & MLP layers under lazy CUDA context + calibrated runtime reserve
+    if vram_mib <= 1600.0:
+        est_non_weight_mib = 540.0 + kv_mib_eff + 64.0
+    elif vram_mib <= 2688.0:
+        est_non_weight_mib = 740.0 + kv_mib_eff + 150.0
+    elif vram_mib <= 4800.0:
+        est_non_weight_mib = 1140.0 + kv_mib_eff + 220.0
+    else:
+        est_non_weight_mib = 1260.0 + kv_mib_eff + (400.0 if eff_layers >= 48 else 230.0)
     avail_weights_mib = max(0.0, vram_mib - est_non_weight_mib)
-    est_res_attn = min(num_layers, max(0, int(avail_weights_mib // attn_layer_mib)))
-    rem_for_mlp = max(0.0, avail_weights_mib - est_res_attn * attn_layer_mib - 180.0)
-    est_res_mlp = min(num_layers, max(0, int(rem_for_mlp // mlp_layer_mib)))
+    est_res_attn = min(eff_layers, max(0, int(avail_weights_mib // max(1.0, attn_layer_mib))))
+    rem_for_mlp = max(0.0, avail_weights_mib - est_res_attn * attn_layer_mib - (0.0 if est_res_attn == eff_layers else 2.0 * attn_layer_mib))
+    est_res_mlp = min(eff_layers, max(0, int(rem_for_mlp // max(1.0, mlp_layer_mib))))
 
     raw_exec = os.environ.get("SKYLET_DENSE_EXEC_MODE", "auto").strip().lower()
     if raw_exec in ("naive_4gb", "gpu_stream", "role_swap_coop"):
@@ -690,7 +897,7 @@ def build_dense_execution_plan(cpu_prof: CPUProfile, gpu_prof: GPUProfile, num_l
     else:
         exec_mode = "role_swap_coop"
 
-    all_llm_gpu_resident = (est_res_attn >= num_layers) and (est_res_mlp >= num_layers) and (vram_mib >= 15360.0)
+    all_llm_gpu_resident = (est_res_attn >= eff_layers) and (est_res_mlp >= eff_layers) and (vram_mib >= 12288.0)
     if vram_mib >= 20480.0 and all_llm_gpu_resident:
         embed_mode = "gpu_resident"
         ds_mode = "gpu_resident"
@@ -701,9 +908,19 @@ def build_dense_execution_plan(cpu_prof: CPUProfile, gpu_prof: GPUProfile, num_l
         embed_mode = "pinned_uva_cpu_gather"
         ds_mode = "pinned_host_stream"
 
-    coop_ratio = compute_adaptive_coop_split_ratio(cpu_prof, gpu_prof)
+    coop_ratio = compute_adaptive_coop_split_ratio(cpu_prof, gpu_prof, mspec)
     rec_spec_method = "none" if exec_mode == "naive_4gb" else "suffix"
-    rec_spec_k = 0 if exec_mode == "naive_4gb" else (6 if (est_res_mlp >= 18 or cpu_prof.moe_threads <= 4) else 8)
+    if exec_mode == "naive_4gb":
+        rec_spec_k = 0
+    elif est_res_mlp >= max(12, eff_layers // 2) or (cpu_prof.moe_threads <= 4 and cpu_prof.effective_isa != "amx"):
+        rec_spec_k = 6
+    elif (cpu_prof.effective_isa == "amx" and cpu_prof.moe_threads >= 3) or (
+        cpu_prof.effective_isa == "avx512_bf16" and cpu_prof.moe_threads >= 8
+    ):
+        # T = 1 + 12 = 13 <= 16 fits inside ONE 16-row AMX tile AND ONE 16-row GPU Tensor Core MMA tile!
+        rec_spec_k = 12
+    else:
+        rec_spec_k = 8
 
     return DenseExecutionPlan(
         quant_mode=quant_mode,
@@ -727,6 +944,19 @@ def build_dense_execution_plan(cpu_prof: CPUProfile, gpu_prof: GPUProfile, num_l
         host_encoder_cache_entries=host_enc_cap,
         preseed_suffix_corpus=(exec_mode != "naive_4gb"),
         compact_mlp_ring=(exec_mode == "role_swap_coop" and quant_mode == "fp8"),
+        model_name=mspec.model_name,
+        num_layers=eff_layers,
+        hidden_size=mspec.hidden_size,
+        intermediate_size=mspec.intermediate_size,
+        tie_word_embeddings=mspec.tie_word_embeddings,
+        is_thinking_model=mspec.is_thinking_model,
+        fp8_attn_layer_mib=mspec.fp8_attn_layer_mib,
+        fp8_mlp_layer_mib=mspec.fp8_mlp_layer_mib,
+        fp8_kv_kib_per_token=mspec.fp8_kv_kib_per_token,
+        stream_fp8_on_load=stream_fp8_on_load,
+        split_vit_merger=split_vit_merger,
+        shared_attn_ring=shared_attn_ring,
+        recommended_vram_preset_mib=mspec.recommended_vram_preset_mib,
     )
 
 
