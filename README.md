@@ -109,7 +109,7 @@ Read the full walkthrough in the **[Technical Report &rarr;](https://weihai-98.g
 | Model | Architecture | Min VRAM | Role &amp; CLI |
 | :--- | :--- | :---: | :--- |
 | **[Qwen4-35B-A3B](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)** | `35B MoE` *(3B Active)* | **`≥ 8 GB`** | Full-duplex GUI &amp; live voice agent &middot; `skylet serve` |
-| **[GUI-Owl-1.5-8B-Instruct](https://huggingface.co/mPLUG/GUI-Owl-1.5-8B-Instruct)** / **[Think](https://huggingface.co/mPLUG/GUI-Owl-1.5-8B-Think)** | `8B Dense VLM` | **`≥ 4 GB`** | Fast direct-action &amp; reasoning GUI agents &middot; `skylet serve-openai` |
+| **[GUI-Owl-1.5 Series](https://huggingface.co/models?search=mPLUG%2FGUI-Owl-1.5)** *(`2B` / `4B` / `8B` / `32B`)* | `Dense VLM` *(Instruct &amp; Think)* | **`≥ 1–8 GB`** | `2B` (`≥1G`) &middot; `4B` (`≥2G`) &middot; `8B` (`≥4G`) &middot; `32B` (`≥8G`) &middot; `skylet serve-openai` |
 
 ---
 
@@ -136,7 +136,7 @@ python scripts/prepare_models.py --moe-dtype int4
 skylet serve --vram-limit-gb 8 --max-cores 12 --host-mem-limit-gb 64 --moe-dtype int4
 skylet demo aim-trainer --relay 127.0.0.1:9000
 
-# Optional: Dense VLM mode (<= 4 GB VRAM) for GUI-Owl-1.5-8B-Instruct / GUI-Owl-1.5-8B-Think
+# Optional: GUI-Owl-1.5 series (2B / 4B / 8B / 32B Dense VLMs, >= 1-8 GB VRAM)
 python scripts/prepare_models.py --model-family gui-owl-8b-instruct
 skylet serve-openai --vram-limit-gb 4 --max-cores 12 --host-mem-limit-gb 64
 ```
